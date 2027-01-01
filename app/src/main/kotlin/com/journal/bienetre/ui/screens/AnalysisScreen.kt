@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -82,6 +84,7 @@ import com.journal.bienetre.model.AnalysisMilestoneProgress
 import com.journal.bienetre.model.CorrelationResult
 import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
+import com.journal.bienetre.model.ExperimentStatus
 import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
 import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.ui.JournalUiState
@@ -109,6 +112,7 @@ private enum class AnalysisSubTab(val label: String) {
 @Composable
 fun AnalysisScreen(
   uiState: JournalUiState,
+  listState: LazyListState = rememberLazyListState(),
   initialSubTabIndex: Int = 0,
   onSubTabChanged: (Int) -> Unit = {},
   onSelectTarget: (String) -> Unit,
@@ -169,6 +173,7 @@ fun AnalysisScreen(
   val report = uiState.regressionReport
 
   LazyColumn(
+    state = listState,
     modifier = modifier.fillMaxSize(),
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -2025,6 +2030,21 @@ private fun ExperimentEvaluationCard(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          if (exp.status == ExperimentStatus.COMPLETED) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Surface(
+              color = MaterialTheme.colorScheme.tertiaryContainer,
+              shape = RoundedCornerShape(999.dp),
+            ) {
+              Text(
+                text = "🏅 Défi terminé",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+              )
+            }
+          }
         }
         Surface(
           color =

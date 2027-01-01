@@ -17,7 +17,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -47,6 +51,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -62,8 +67,8 @@ import com.journal.bienetre.model.Sprint2RegularityLogic
 import com.journal.bienetre.ui.JournalUiState
 import com.journal.bienetre.ui.theme.scoreContainerColor
 import com.journal.bienetre.ui.theme.scoreOnContainerColor
-import com.journal.bienetre.ui.theme.scoreOnSoftBackgroundColor
-import com.journal.bienetre.ui.theme.scoreSoftBackgroundColor
+import com.journal.bienetre.ui.theme.themedScoreOnSoftBackgroundColor
+import com.journal.bienetre.ui.theme.themedScoreSoftBackgroundColor
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
@@ -84,6 +89,7 @@ private val monthShortHeaders =
 fun HistoryScreen(
   uiState: JournalUiState,
   onOpenDateInJournal: (LocalDate) -> Unit,
+  listState: LazyListState = rememberLazyListState(),
   modifier: Modifier = Modifier,
 ) {
   val today = LocalDate.now()
@@ -105,6 +111,7 @@ fun HistoryScreen(
     }
 
   LazyColumn(
+    state = listState,
     modifier = modifier.fillMaxSize(),
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -124,7 +131,7 @@ fun HistoryScreen(
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             CalendarViewMode.entries.forEach { mode ->
@@ -136,9 +143,13 @@ fun HistoryScreen(
                 shape = RoundedCornerShape(10.dp),
                 modifier =
                   Modifier.weight(1f)
-                    .height(38.dp)
+                    .height(44.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable { viewMode = mode },
+                    .selectable(
+                      selected = isSelected,
+                      role = Role.RadioButton,
+                      onClick = { viewMode = mode },
+                    ),
               ) {
                 Box(contentAlignment = Alignment.Center) {
                   Text(
@@ -796,7 +807,7 @@ private fun HistoryListEntryCard(
     ) {
       if (satisfactionScore != null) {
         Surface(
-          color = scoreSoftBackgroundColor(satisfactionScore),
+          color = themedScoreSoftBackgroundColor(satisfactionScore),
           shape = RoundedCornerShape(10.dp),
           border = BorderStroke(1.dp, scoreContainerColor(satisfactionScore)),
           modifier = Modifier.size(38.dp),
@@ -806,7 +817,7 @@ private fun HistoryListEntryCard(
               text = "$satisfactionScore/5",
               style = MaterialTheme.typography.labelMedium,
               fontWeight = FontWeight.Bold,
-              color = scoreOnSoftBackgroundColor(satisfactionScore),
+              color = themedScoreOnSoftBackgroundColor(satisfactionScore),
             )
           }
         }

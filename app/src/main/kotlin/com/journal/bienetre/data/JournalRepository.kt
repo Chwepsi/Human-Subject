@@ -47,9 +47,10 @@ class JournalRepository(context: Context) {
     entry: DailyEntry,
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ) {
     activeDb.saveDailyEntry(entry)
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun restoreDailyEntries(
@@ -57,18 +58,20 @@ class JournalRepository(context: Context) {
     drafts: Collection<EntryDraft> = emptyList(),
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ) {
     activeDb.restoreEntriesAndDrafts(entries, drafts)
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun deleteDailyEntry(
     date: String,
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ) {
     activeDb.deleteDailyEntry(date)
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun updateTrackingMode(
@@ -76,13 +79,18 @@ class JournalRepository(context: Context) {
     mode: TrackingMode,
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ) {
     activeDb.updateTrackingMode(criterionId, mode)
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun updateCausalRole(criterionId: String, role: CausalRole) {
     activeDb.updateCausalRole(criterionId, role)
+  }
+
+  fun updateCriteriaSortOrder(orderedIds: List<String>) {
+    activeDb.updateCriteriaSortOrder(orderedIds)
   }
 
   fun addCustomCriterion(
@@ -96,6 +104,7 @@ class JournalRepository(context: Context) {
     causalRole: CausalRole = CausalRole.inferDefault("", label, category, valueType),
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ): Criterion {
     val created =
       activeDb.addCustomCriterion(
@@ -108,7 +117,7 @@ class JournalRepository(context: Context) {
         unit = unit,
         causalRole = causalRole,
       )
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
     return created
   }
 
@@ -116,9 +125,10 @@ class JournalRepository(context: Context) {
     criterionId: String,
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ) {
     activeDb.deleteCustomCriterion(criterionId)
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun restoreCustomCriterion(
@@ -126,15 +136,17 @@ class JournalRepository(context: Context) {
     valuesByDate: Map<String, String>,
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ) {
     activeDb.restoreCustomCriterion(criterion, valuesByDate)
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun importCsv(
     csvContent: String,
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ): Int {
     val criteria = activeDb.getAllCriteria()
     val parsed = CsvExporter.parseCsv(csvContent, criteria)
@@ -142,7 +154,7 @@ class JournalRepository(context: Context) {
     for (entry in parsed) {
       activeDb.saveDailyEntry(entry)
     }
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
     return parsed.size
   }
 
@@ -152,22 +164,24 @@ class JournalRepository(context: Context) {
     demoExperiments: List<NOf1Experiment> = emptyList(),
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ) {
     isDemoMode = true
     prefs.edit().putBoolean(KEY_DEMO_MODE, true).apply()
     demoDbHelper.resetAndLoadDemoDataset(entries, trackingModesToUpdate, demoExperiments)
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun deactivateDemoMode(
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ) {
     isDemoMode = false
     prefs.edit().putBoolean(KEY_DEMO_MODE, false).apply()
     demoDbHelper.clearAllEntries()
     demoDbHelper.replaceAllExperiments(emptyList())
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun getAllExperiments(): List<NOf1Experiment> = activeDb.getAllExperiments()
@@ -183,9 +197,10 @@ class JournalRepository(context: Context) {
   fun clearAllEntries(
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
   ) {
     activeDb.clearAllEntries()
-    syncInternalCsv(delimiter, includeMetadata)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun buildCsvContent(delimiter: CsvDelimiter, includeMetadata: Boolean = false): String {

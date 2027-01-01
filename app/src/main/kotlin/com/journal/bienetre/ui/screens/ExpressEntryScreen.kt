@@ -1,10 +1,8 @@
 package com.journal.bienetre.ui.screens
 
 import android.app.Activity
-import android.app.TimePickerDialog
 import android.content.Intent
 import android.speech.RecognizerIntent
-import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +30,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -72,7 +72,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -90,9 +89,12 @@ import com.journal.bienetre.model.SaveClosureSnapshot
 import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
 import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.ui.JournalUiState
+import com.journal.bienetre.ui.components.JournalTimePickerDialog
+import com.journal.bienetre.ui.components.performConfirmHaptic
+import com.journal.bienetre.ui.components.performSelectionHaptic
 import com.journal.bienetre.ui.theme.scoreContainerColor
 import com.journal.bienetre.ui.theme.scoreOnContainerColor
-import com.journal.bienetre.ui.theme.scoreSoftBackgroundColor
+import com.journal.bienetre.ui.theme.themedScoreSoftBackgroundColor
 import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -218,7 +220,7 @@ fun ExpressEntryScreen(
           }
         },
         onTapQuickTag = { tag ->
-          view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+          performSelectionHaptic(view)
           onAppendPostSaveNote(tag, true)
         },
         onFinish = onFinish,
@@ -240,9 +242,7 @@ fun ExpressEntryScreen(
             if (allRequiredFilled && safeIndex >= required.lastIndex) {
               val saved = onAutoSave(entryMode)
               if (saved) {
-                if (!view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)) {
-                  view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                }
+                performConfirmHaptic(view)
                 isSaved = true
               }
             } else if (safeIndex < required.lastIndex) {
@@ -257,9 +257,7 @@ fun ExpressEntryScreen(
               } else {
                 val saved = onAutoSave(entryMode)
                 if (saved) {
-                  if (!view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)) {
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                  }
+                  performConfirmHaptic(view)
                   isSaved = true
                 }
               }
@@ -369,14 +367,14 @@ fun ExpressEntryScreen(
               CriterionValueType.SCALE_5 -> {
                 val selectedScore = currentRaw?.toIntOrNull()
                 Row(
-                  modifier = Modifier.fillMaxWidth(),
+                  modifier = Modifier.fillMaxWidth().selectableGroup(),
                   horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                   for (score in 1..5) {
                     val isSelected = selectedScore == score
                     val bgColor =
                       if (isSelected) scoreContainerColor(score)
-                      else scoreSoftBackgroundColor(score).copy(alpha = 0.6f)
+                      else themedScoreSoftBackgroundColor(score).copy(alpha = 0.6f)
                     val fgColor =
                       if (isSelected) scoreOnContainerColor(score)
                       else MaterialTheme.colorScheme.onSurface
@@ -393,15 +391,18 @@ fun ExpressEntryScreen(
                           .height(64.dp)
                           .semantics {
                             contentDescription = "${activeCrit.label} note $score sur 5"
-                            selected = isSelected
                           }
                           .clip(RoundedCornerShape(14.dp))
-                          .clickable {
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            val rawStr = score.toString()
-                            onSelectDiscreteValue(activeCrit.id, rawStr)
-                            advanceAfterSelection(uiState.draftValues + (activeCrit.id to rawStr))
-                          },
+                          .selectable(
+                            selected = isSelected,
+                            role = Role.RadioButton,
+                            onClick = {
+                              performSelectionHaptic(view)
+                              val rawStr = score.toString()
+                              onSelectDiscreteValue(activeCrit.id, rawStr)
+                              advanceAfterSelection(uiState.draftValues + (activeCrit.id to rawStr))
+                            },
+                          ),
                     ) {
                       Column(
                         modifier = Modifier.fillMaxSize(),
@@ -447,7 +448,7 @@ fun ExpressEntryScreen(
 
               CriterionValueType.BOOLEAN -> {
                 Row(
-                  modifier = Modifier.fillMaxWidth(),
+                  modifier = Modifier.fillMaxWidth().selectableGroup(),
                   horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                   listOf("0" to "Non", "1" to "Oui").forEach { (code, label) ->
@@ -470,12 +471,19 @@ fun ExpressEntryScreen(
                       modifier =
                         Modifier.weight(1f)
                           .height(64.dp)
+                          .semantics {
+                            contentDescription = "${activeCrit.label} : $label"
+                          }
                           .clip(RoundedCornerShape(14.dp))
-                          .clickable {
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            onSelectDiscreteValue(activeCrit.id, code)
-                            advanceAfterSelection(uiState.draftValues + (activeCrit.id to code))
-                          },
+                          .selectable(
+                            selected = isSelected,
+                            role = Role.RadioButton,
+                            onClick = {
+                              performSelectionHaptic(view)
+                              onSelectDiscreteValue(activeCrit.id, code)
+                              advanceAfterSelection(uiState.draftValues + (activeCrit.id to code))
+                            },
+                          ),
                     ) {
                       Box(contentAlignment = Alignment.Center) {
                         Text(
@@ -523,7 +531,7 @@ private fun ExpressObjectiveInputBlock(
   onSetAndAdvance: (String) -> Unit,
   onSetRaw: (String) -> Unit,
 ) {
-  val context = LocalContext.current
+  var showTimePicker by remember { mutableStateOf(false) }
   Column(
     modifier = Modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -532,18 +540,18 @@ private fun ExpressObjectiveInputBlock(
     when (criterion.valueType) {
       CriterionValueType.TIME_OF_DAY -> {
         val currentMinutes = rawValue?.let { ValueFormatters.hhMmToMinutes(it) }
-        val openPicker = {
-          val seed = currentMinutes ?: defaultMinutes
-          TimePickerDialog(
-            context,
-            { _, h, m -> onSetAndAdvance(ValueFormatters.minutesToHhMm(h * 60 + m)) },
-            (seed / 60) % 24,
-            seed % 60,
-            true,
-          ).show()
+        val seed = currentMinutes ?: defaultMinutes
+        if (showTimePicker) {
+          JournalTimePickerDialog(
+            title = criterion.label,
+            initialHour = (seed / 60) % 24,
+            initialMinute = seed % 60,
+            onConfirm = { h, m -> onSetAndAdvance(ValueFormatters.minutesToHhMm(h * 60 + m)) },
+            onDismiss = { showTimePicker = false },
+          )
         }
         FilledTonalButton(
-          onClick = openPicker,
+          onClick = { showTimePicker = true },
           modifier = Modifier.fillMaxWidth().height(56.dp),
           shape = RoundedCornerShape(14.dp),
         ) {

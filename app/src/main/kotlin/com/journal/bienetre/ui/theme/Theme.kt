@@ -5,6 +5,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Color
+
+val LocalIsDarkTheme = staticCompositionLocalOf { false }
 
 private val DarkColorScheme =
   darkColorScheme(
@@ -26,6 +31,12 @@ private val DarkColorScheme =
     onSurface = DarkOnSurface,
     surfaceVariant = DarkSurfaceVariant,
     onSurfaceVariant = DarkOnSurfaceVariant,
+    outline = SageOutlineDark,
+    outlineVariant = SageOutlineVariantDark,
+    error = ErrorDark,
+    onError = OnErrorDark,
+    errorContainer = ErrorContainerDark,
+    onErrorContainer = OnErrorContainerDark,
   )
 
 private val LightColorScheme =
@@ -61,5 +72,15 @@ fun JournalBienEtreTheme(
   content: @Composable () -> Unit,
 ) {
   val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
-  MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
+  CompositionLocalProvider(LocalIsDarkTheme provides darkTheme) {
+    MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
+  }
 }
+
+@Composable
+fun themedScoreSoftBackgroundColor(score: Int): Color =
+  scoreSoftBackgroundColor(score = score, darkTheme = LocalIsDarkTheme.current)
+
+@Composable
+fun themedScoreOnSoftBackgroundColor(score: Int): Color =
+  scoreOnSoftBackgroundColor(score = score, darkTheme = LocalIsDarkTheme.current)

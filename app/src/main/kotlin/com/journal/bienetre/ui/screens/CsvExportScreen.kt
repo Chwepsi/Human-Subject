@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,19 +60,21 @@ import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.ui.JournalUiState
 import java.io.File
 import java.time.LocalDate
+import kotlinx.coroutines.launch
 
 @Composable
 fun CsvExportScreen(
   uiState: JournalUiState,
   onSetDelimiter: (CsvDelimiter) -> Unit,
   onToggleIncludeMetadata: () -> Unit,
-  onPrepareShareFile: () -> File,
-  onImportCsvContent: (String) -> Int,
+  onPrepareShareFile: suspend () -> File,
+  onImportCsvContent: suspend (String) -> Int,
   onShowMessage: (String) -> Unit,
   onNavigateBack: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val scope = rememberCoroutineScope()
 
   val saveDocumentLauncher =
     rememberLauncherForActivityResult(
@@ -93,17 +96,19 @@ fun CsvExportScreen(
       contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
       if (uri != null) {
-        runCatching {
-          context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-            it.readText()
-          } ?: ""
-        }
-          .onSuccess { content ->
-            val count = onImportCsvContent(content)
-            if (count > 0) onShowMessage("$count journée(s) importée(s) depuis le CSV")
-            else onShowMessage("Aucune entrée valide détectée dans ce fichier")
+        scope.launch {
+          runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+              it.readText()
+            } ?: ""
           }
-          .onFailure { onShowMessage("Impossible de lire ce fichier CSV") }
+            .onSuccess { content ->
+              val count = onImportCsvContent(content)
+              if (count > 0) onShowMessage("$count journée(s) importée(s) depuis le CSV")
+              else onShowMessage("Aucune entrée valide détectée dans ce fichier")
+            }
+            .onFailure { onShowMessage("Impossible de lire ce fichier CSV") }
+        }
       }
     }
 
@@ -215,24 +220,26 @@ fun CsvExportScreen(
 
               FilledTonalButton(
                 onClick = {
-                  runCatching {
-                    val file = onPrepareShareFile()
-                    val uri =
-                      FileProvider.getUriForFile(
-                        context,
-                        "${context.packageName}.fileprovider",
-                        file,
-                      )
-                    val intent =
-                      Intent(Intent.ACTION_SEND).apply {
-                        type = "text/csv"
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        putExtra(Intent.EXTRA_SUBJECT, "Journal Bien-Être CSV")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                      }
-                    context.startActivity(Intent.createChooser(intent, "Partager le CSV"))
+                  scope.launch {
+                    runCatching {
+                      val file = onPrepareShareFile()
+                      val uri =
+                        FileProvider.getUriForFile(
+                          context,
+                          "${context.packageName}.fileprovider",
+                          file,
+                        )
+                      val intent =
+                        Intent(Intent.ACTION_SEND).apply {
+                          type = "text/csv"
+                          putExtra(Intent.EXTRA_STREAM, uri)
+                          putExtra(Intent.EXTRA_SUBJECT, "Journal Bien-Être CSV")
+                          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                      context.startActivity(Intent.createChooser(intent, "Partager le CSV"))
+                    }
+                      .onFailure { onShowMessage("Impossible d'ouvrir le partage") }
                   }
-                    .onFailure { onShowMessage("Impossible d'ouvrir le partage") }
                 },
                 modifier = Modifier.weight(1f).height(48.dp),
                 shape = RoundedCornerShape(12.dp),

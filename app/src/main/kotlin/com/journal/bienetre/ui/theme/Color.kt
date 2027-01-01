@@ -51,6 +51,13 @@ val DarkSurface = Color(0xFF181C19)
 val DarkSurfaceVariant = Color(0xFF262D28)
 val DarkOnSurface = Color(0xFFE3E7E3)
 val DarkOnSurfaceVariant = Color(0xFFC2CBC5)
+val SageOutlineDark = Color(0xFF8C9690)
+val SageOutlineVariantDark = Color(0xFF3E4842)
+
+val ErrorDark = Color(0xFFFFB4AB)
+val OnErrorDark = Color(0xFF690005)
+val ErrorContainerDark = Color(0xFF93000A)
+val OnErrorContainerDark = Color(0xFFFFDAD6)
 
 // Couleurs progressives pour les notes de 1 à 5
 fun scoreContainerColor(score: Int): Color =
@@ -69,22 +76,44 @@ fun scoreOnContainerColor(score: Int): Color =
     else -> Color.White
   }
 
-fun scoreSoftBackgroundColor(score: Int): Color =
-  when (score) {
-    1 -> Color(0xFFFCE6E5)
-    2 -> Color(0xFFFEECE0)
-    3 -> Color(0xFFFEF5DC)
-    4 -> Color(0xFFE5F3E7)
-    5 -> Color(0xFFD8EFE5)
-    else -> Color(0xFFE7ECE7)
+fun scoreSoftBackgroundColor(score: Int, darkTheme: Boolean = false): Color =
+  if (darkTheme) {
+    when (score) {
+      1 -> Color(0xFF421C1B)
+      2 -> Color(0xFF422814)
+      3 -> Color(0xFF3F3210)
+      4 -> Color(0xFF1D3822)
+      5 -> Color(0xFF14362B)
+      else -> DarkSurfaceVariant
+    }
+  } else {
+    when (score) {
+      1 -> Color(0xFFFCE6E5)
+      2 -> Color(0xFFFEECE0)
+      3 -> Color(0xFFFEF5DC)
+      4 -> Color(0xFFE5F3E7)
+      5 -> Color(0xFFD8EFE5)
+      else -> Color(0xFFE7ECE7)
+    }
   }
 
-fun scoreOnSoftBackgroundColor(score: Int): Color =
-  when (score) {
-    1 -> Color(0xFF8A1F1C)
-    2 -> Color(0xFF8F4310)
-    3 -> Color(0xFF7A5600)
-    4 -> Color(0xFF1E5C2A)
-    5 -> Color(0xFF164B3A)
-    else -> CreamOnBackground
+fun scoreOnSoftBackgroundColor(score: Int, darkTheme: Boolean = false): Color =
+  if (darkTheme) {
+    when (score) {
+      1 -> Color(0xFFFFB4AE)
+      2 -> Color(0xFFFFC299)
+      3 -> Color(0xFFFAD97A)
+      4 -> Color(0xFFA8E2B2)
+      5 -> Color(0xFF9CE0C6)
+      else -> DarkOnSurface
+    }
+  } else {
+    when (score) {
+      1 -> Color(0xFF8A1F1C)
+      2 -> Color(0xFF8F4310)
+      3 -> Color(0xFF7A5600)
+      4 -> Color(0xFF1E5C2A)
+      5 -> Color(0xFF164B3A)
+      else -> CreamOnBackground
+    }
   }

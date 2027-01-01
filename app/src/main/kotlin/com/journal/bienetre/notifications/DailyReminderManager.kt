@@ -15,7 +15,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.journal.bienetre.MainActivity
 import com.journal.bienetre.R
+import com.journal.bienetre.data.AutoBackupManager
 import com.journal.bienetre.data.JournalDatabaseHelper
+import com.journal.bienetre.model.CsvDelimiter
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.SmartReminderEstimate
 import com.journal.bienetre.model.Sprint2RegularityLogic
@@ -24,6 +26,9 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * M1: Manages daily smart reminder notifications scheduled via AlarmManager.
@@ -317,11 +322,47 @@ class DailyReminderReceiver : BroadcastReceiver() {
           DailyReminderManager.showReminderNotificationIfUnfilled(context)
         }
       }
+      WeeklyDigestManager.ACTION_WEEKLY_DIGEST_ALARM -> {
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+          try {
+            WeeklyDigestManager.showWeeklyDigestNotification(context)
+            WeeklyDigestManager.syncSchedule(context)
+          } finally {
+            pendingResult.finish()
+          }
+        }
+      }
+      AutoBackupManager.ACTION_WEEKLY_BACKUP_ALARM -> {
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+          try {
+            val prefs =
+              context.applicationContext.getSharedPreferences(
+                DailyReminderManager.PREFS_NAME,
+                Context.MODE_PRIVATE,
+              )
+            val delimiter =
+              prefs.getString("csv_delimiter", null)?.let {
+                runCatching { CsvDelimiter.valueOf(it) }.getOrNull()
+              } ?: CsvDelimiter.COMMA
+            val includeMeta = prefs.getBoolean("csv_include_metadata", false)
+            if (AutoBackupManager.getStatus(context).enabled) {
+              AutoBackupManager.performBackupNow(context, delimiter, includeMeta)
+            }
+            AutoBackupManager.syncSchedule(context)
+          } finally {
+            pendingResult.finish()
+          }
+        }
+      }
       Intent.ACTION_BOOT_COMPLETED,
       Intent.ACTION_MY_PACKAGE_REPLACED,
       Intent.ACTION_TIME_CHANGED,
       Intent.ACTION_TIMEZONE_CHANGED -> {
         DailyReminderManager.syncSchedule(context)
+        WeeklyDigestManager.syncSchedule(context)
+        AutoBackupManager.syncSchedule(context)
         JournalMoodWidgetProvider.refreshAllWidgets(context)
       }
     }

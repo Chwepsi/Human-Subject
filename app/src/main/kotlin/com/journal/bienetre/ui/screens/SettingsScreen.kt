@@ -1,11 +1,11 @@
 package com.journal.bienetre.ui.screens
 
 import android.Manifest
-import android.app.TimePickerDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Share
@@ -43,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,12 +58,19 @@ import com.journal.bienetre.data.PassiveCollectorManager
 import com.journal.bienetre.model.CsvDelimiter
 import com.journal.bienetre.notifications.DailyReminderManager
 import com.journal.bienetre.ui.JournalUiState
+import com.journal.bienetre.ui.components.JournalTimePickerDialog
 import java.io.File
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen(
   uiState: JournalUiState,
+  listState: LazyListState = rememberLazyListState(),
   onOpenCriteriaSubScreen: () -> Unit,
   onOpenCsvPreviewSubScreen: () -> Unit,
   onToggleAutoSyncSensors: () -> Unit,
@@ -72,10 +82,15 @@ fun SettingsScreen(
   onSetReminderEnabled: (Boolean) -> Unit,
   onSetReminderManualTime: (Int?) -> Unit,
   onTriggerPreviewReminder: () -> Boolean,
+  onSetWeeklyDigestEnabled: (Boolean) -> Unit = {},
+  onTriggerPreviewWeeklyDigest: () -> Boolean = { false },
+  onSetAutoBackupEnabled: (Boolean) -> Unit = {},
+  onSetAutoBackupFolder: (Uri) -> Unit = {},
+  onRunAutoBackupNow: () -> Unit = {},
   onSetDelimiter: (CsvDelimiter) -> Unit,
   onToggleIncludeMetadata: () -> Unit,
-  onPrepareShareFile: () -> File,
-  onImportCsvContent: (String) -> Int,
+  onPrepareShareFile: suspend () -> File,
+  onImportCsvContent: suspend (String) -> Int,
   onToggleAntiBiasOrder: () -> Unit,
   onToggleAutoAdvance: () -> Unit,
   onToggleBiasCorrections: () -> Unit,
@@ -86,20 +101,47 @@ fun SettingsScreen(
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val scope = rememberCoroutineScope()
   var showDemoConfirm by remember { mutableStateOf(false) }
   var showClearConfirm by remember { mutableStateOf(false) }
+  var showReminderTimePicker by remember { mutableStateOf(false) }
+  var pendingPermissionPurpose by remember { mutableStateOf<String?>(null) }
 
   val notifPermissionLauncher =
     rememberLauncherForActivityResult(
       contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
       onRefreshReminderCapabilities()
-      if (granted) {
-        onSetReminderEnabled(true)
-        onShowMessage("Rappel quotidien activé")
-      } else {
-        onSetReminderEnabled(false)
-        onShowMessage("Autorisez les notifications pour recevoir le rappel quotidien")
+      when (pendingPermissionPurpose) {
+        "weekly" -> {
+          if (granted) {
+            onSetWeeklyDigestEnabled(true)
+            onShowMessage("Bilan hebdomadaire activé")
+          } else {
+            onSetWeeklyDigestEnabled(false)
+            onShowMessage("Autorisez les notifications pour recevoir le bilan hebdomadaire")
+          }
+        }
+        else -> {
+          if (granted) {
+            onSetReminderEnabled(true)
+            onShowMessage("Rappel quotidien activé")
+          } else {
+            onSetReminderEnabled(false)
+            onShowMessage("Autorisez les notifications pour recevoir le rappel quotidien")
+          }
+        }
+      }
+      pendingPermissionPurpose = null
+    }
+
+  val backupFolderLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+      if (uri != null) {
+        onSetAutoBackupFolder(uri)
+        onShowMessage("Dossier de sauvegarde hebdomadaire configuré")
       }
     }
 
@@ -131,17 +173,19 @@ fun SettingsScreen(
       contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
       if (uri != null) {
-        runCatching {
-          context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-            it.readText()
-          } ?: ""
-        }
-          .onSuccess { content ->
-            val count = onImportCsvContent(content)
-            if (count > 0) onShowMessage("$count journée(s) importée(s) depuis le CSV")
-            else onShowMessage("Aucune entrée valide détectée dans ce fichier")
+        scope.launch {
+          runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+              it.readText()
+            } ?: ""
           }
-          .onFailure { onShowMessage("Impossible de lire ce fichier CSV") }
+            .onSuccess { content ->
+              val count = onImportCsvContent(content)
+              if (count > 0) onShowMessage("$count journée(s) importée(s) depuis le CSV")
+              else onShowMessage("Aucune entrée valide détectée dans ce fichier")
+            }
+            .onFailure { onShowMessage("Impossible de lire ce fichier CSV") }
+        }
       }
     }
 
@@ -203,6 +247,7 @@ fun SettingsScreen(
   val caps = uiState.passiveCapabilities
 
   LazyColumn(
+    state = listState,
     modifier = modifier.fillMaxSize(),
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -364,7 +409,7 @@ fun SettingsScreen(
       }
     }
 
-    // 3. Rappels (M1)
+    // 3. Rappels (M1 + M11)
     item {
       val effectiveMins = uiState.effectiveReminderMinutes
       val activeTimeStr = DailyReminderManager.formatMinutesClock(effectiveMins)
@@ -376,17 +421,17 @@ fun SettingsScreen(
           else -> "21h30 par défaut"
         }
 
-      val openReminderTimePicker = {
-        TimePickerDialog(
-          context,
-          { _, hourOfDay, minute ->
+      if (showReminderTimePicker) {
+        JournalTimePickerDialog(
+          title = "Heure du rappel quotidien",
+          initialHour = (effectiveMins / 60) % 24,
+          initialMinute = effectiveMins % 60,
+          onConfirm = { hourOfDay, minute ->
             onSetReminderManualTime(hourOfDay * 60 + minute)
             onShowMessage("Rappel réglé à ${DailyReminderManager.formatMinutesClock(hourOfDay * 60 + minute)}")
           },
-          (effectiveMins / 60) % 24,
-          effectiveMins % 60,
-          true,
-        ).show()
+          onDismiss = { showReminderTimePicker = false },
+        )
       }
 
       SettingsSectionCard(title = "3. Rappels") {
@@ -416,6 +461,7 @@ fun SettingsScreen(
                   Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     !DailyReminderManager.hasNotificationPermission(context)
                 ) {
+                  pendingPermissionPurpose = "daily"
                   notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 } else {
                   onSetReminderEnabled(true)
@@ -441,7 +487,7 @@ fun SettingsScreen(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           OutlinedButton(
-            onClick = openReminderTimePicker,
+            onClick = { showReminderTimePicker = true },
             modifier = Modifier.weight(1f),
           ) {
             Text("Modifier l'heure", maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -452,6 +498,7 @@ fun SettingsScreen(
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                   !DailyReminderManager.hasNotificationPermission(context)
               ) {
+                pendingPermissionPurpose = "daily"
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
               } else if (onTriggerPreviewReminder()) {
                 onShowMessage("Notification de test envoyée")
@@ -477,6 +524,68 @@ fun SettingsScreen(
           ) {
             Text("Revenir à l'heure habituelle ($smartClock)")
           }
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        // M11: Bilan hebdomadaire (dimanche soir)
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+              text = "Bilan hebdomadaire (dimanche 20h00)",
+              style = MaterialTheme.typography.bodyMedium,
+              fontWeight = FontWeight.Medium,
+            )
+            Text(
+              text = "Résumé de votre semaine : jours remplis, meilleure journée et levier clé.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Spacer(modifier = Modifier.width(8.dp))
+          Switch(
+            checked = uiState.weeklyDigestEnabled && uiState.notificationPermissionGranted,
+            onCheckedChange = { wantEnable ->
+              if (wantEnable) {
+                if (
+                  Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !DailyReminderManager.hasNotificationPermission(context)
+                ) {
+                  pendingPermissionPurpose = "weekly"
+                  notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                  onSetWeeklyDigestEnabled(true)
+                  onShowMessage("Bilan hebdomadaire activé")
+                }
+              } else {
+                onSetWeeklyDigestEnabled(false)
+                onShowMessage("Bilan hebdomadaire désactivé")
+              }
+            },
+          )
+        }
+
+        OutlinedButton(
+          onClick = {
+            if (
+              Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !DailyReminderManager.hasNotificationPermission(context)
+            ) {
+              pendingPermissionPurpose = "weekly"
+              notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else if (onTriggerPreviewWeeklyDigest()) {
+              onShowMessage("Bilan hebdomadaire de test envoyé")
+            } else {
+              onShowMessage("Impossible d'afficher le bilan")
+            }
+          },
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text("Tester le bilan hebdomadaire")
         }
       }
     }
@@ -526,23 +635,25 @@ fun SettingsScreen(
 
           FilledTonalButton(
             onClick = {
-              runCatching {
-                val file = onPrepareShareFile()
-                val uri =
-                  FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    file,
-                  )
-                val intent =
-                  Intent(Intent.ACTION_SEND).apply {
-                    type = "text/csv"
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    putExtra(Intent.EXTRA_SUBJECT, "Journal Bien-Être CSV")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                  }
-                context.startActivity(Intent.createChooser(intent, "Partager le CSV"))
-              }.onFailure { onShowMessage("Impossible d'ouvrir le partage") }
+              scope.launch {
+                runCatching {
+                  val file = onPrepareShareFile()
+                  val uri =
+                    FileProvider.getUriForFile(
+                      context,
+                      "${context.packageName}.fileprovider",
+                      file,
+                    )
+                  val intent =
+                    Intent(Intent.ACTION_SEND).apply {
+                      type = "text/csv"
+                      putExtra(Intent.EXTRA_STREAM, uri)
+                      putExtra(Intent.EXTRA_SUBJECT, "Journal Bien-Être CSV")
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                  context.startActivity(Intent.createChooser(intent, "Partager le CSV"))
+                }.onFailure { onShowMessage("Impossible d'ouvrir le partage") }
+              }
             },
             modifier = Modifier.weight(1f).height(44.dp),
             shape = RoundedCornerShape(10.dp),
@@ -583,6 +694,90 @@ fun SettingsScreen(
             modifier = Modifier.weight(1f),
           ) {
             Text("Aperçu tableau", maxLines = 1)
+          }
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        // H2: Sauvegarde hebdomadaire automatique
+        val backupStatus = uiState.autoBackupStatus
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+              text = "Sauvegarde automatique hebdomadaire",
+              style = MaterialTheme.typography.bodyMedium,
+              fontWeight = FontWeight.Medium,
+            )
+            Text(
+              text =
+                if (backupStatus.folderLabel != null) "Dossier : ${backupStatus.folderLabel}"
+                else "Exporte chaque dimanche vers un dossier choisi une seule fois.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Spacer(modifier = Modifier.width(8.dp))
+          Switch(
+            checked = backupStatus.enabled && backupStatus.folderUri != null,
+            onCheckedChange = { wantEnable ->
+              if (wantEnable && backupStatus.folderUri == null) {
+                backupFolderLauncher.launch(null)
+              } else {
+                onSetAutoBackupEnabled(wantEnable)
+              }
+            },
+          )
+        }
+
+        if (backupStatus.lastBackupEpochMs > 0L) {
+          val formattedLast =
+            remember(backupStatus.lastBackupEpochMs) {
+              val zdt =
+                Instant.ofEpochMilli(backupStatus.lastBackupEpochMs)
+                  .atZone(ZoneId.systemDefault())
+              DateTimeFormatter.ofPattern("d MMM yyyy 'à' HH:mm", Locale.FRENCH).format(zdt)
+            }
+          Text(
+            text = "Dernière sauvegarde : $formattedLast",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+          )
+        } else if (!backupStatus.lastStatusMessage.isNullOrBlank()) {
+          Text(
+            text = backupStatus.lastStatusMessage,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedButton(
+            onClick = { backupFolderLauncher.launch(null) },
+            modifier = Modifier.weight(1f),
+          ) {
+            Text(
+              text = if (backupStatus.folderUri == null) "Choisir un dossier" else "Changer",
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          FilledTonalButton(
+            onClick = onRunAutoBackupNow,
+            enabled = backupStatus.folderUri != null && !uiState.isRunningAutoBackup,
+            modifier = Modifier.weight(1f),
+          ) {
+            Text(
+              text = if (uiState.isRunningAutoBackup) "Sauvegarde..." else "Sauvegarder",
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
           }
         }
       }

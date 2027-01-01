@@ -304,6 +304,21 @@ class JournalDatabaseHelper(
     db.update("criteria", values, "id = ?", arrayOf(criterionId))
   }
 
+  fun updateCriteriaSortOrder(orderedIds: List<String>) {
+    if (orderedIds.isEmpty()) return
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+      orderedIds.forEachIndexed { index, id ->
+        val values = ContentValues().apply { put("sort_order", index + 1) }
+        db.update("criteria", values, "id = ?", arrayOf(id))
+      }
+      db.setTransactionSuccessful()
+    } finally {
+      db.endTransaction()
+    }
+  }
+
   fun addCustomCriterion(
     label: String,
     category: String,

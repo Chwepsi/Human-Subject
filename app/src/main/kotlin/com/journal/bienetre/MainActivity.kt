@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Edit
@@ -55,6 +56,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
 import com.journal.bienetre.notifications.DailyReminderManager
+import com.journal.bienetre.notifications.WeeklyDigestManager
 import com.journal.bienetre.ui.JournalViewModel
 import com.journal.bienetre.ui.screens.AnalysisScreen
 import com.journal.bienetre.ui.screens.AnalysisTabIndex
@@ -123,6 +125,7 @@ data class ExpressLaunchRequest(
 
 class MainActivity : ComponentActivity() {
   private var launchRequest by mutableStateOf(ExpressLaunchRequest())
+  private var weeklyDigestTick by mutableIntStateOf(0)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -136,6 +139,7 @@ class MainActivity : ComponentActivity() {
         JournalApp(
           initialShowHealthRationale = showHealthRationale,
           expressLaunchRequest = launchRequest,
+          weeklyDigestTick = weeklyDigestTick,
         )
       }
     }
@@ -149,6 +153,9 @@ class MainActivity : ComponentActivity() {
 
   private fun consumeExpressLaunchIntent(intent: Intent?) {
     if (intent == null) return
+    if (intent.getBooleanExtra(WeeklyDigestManager.EXTRA_OPEN_WEEKLY_DIGEST, false)) {
+      weeklyDigestTick++
+    }
     val fromReminder =
       intent.getBooleanExtra(DailyReminderManager.EXTRA_OPEN_TODAY_FROM_REMINDER, false)
     val fromExpressExtra =
@@ -181,6 +188,7 @@ fun JournalApp(
   viewModel: JournalViewModel = viewModel(),
   initialShowHealthRationale: Boolean = false,
   expressLaunchRequest: ExpressLaunchRequest = ExpressLaunchRequest(),
+  weeklyDigestTick: Int = 0,
 ) {
   val uiState by viewModel.uiState.collectAsState()
   var currentTab by rememberSaveable { mutableStateOf(AppTab.TODAY) }
@@ -195,6 +203,27 @@ fun JournalApp(
   var scrollToOptionalTick by rememberSaveable { mutableIntStateOf(0) }
   val snackbarHostState = remember { SnackbarHostState() }
   val scope = rememberCoroutineScope()
+
+  // D5: Persistent scroll positions per top-level tab
+  val todayListState = rememberLazyListState()
+  val historyListState = rememberLazyListState()
+  val analysisListState = rememberLazyListState()
+  val settingsListState = rememberLazyListState()
+
+  // G2: Only compute full regression analysis when the Analysis tab is visible
+  LaunchedEffect(currentTab, showExpressMode) {
+    viewModel.setAnalysisTabVisible(currentTab == AppTab.ANALYSIS && !showExpressMode)
+  }
+
+  LaunchedEffect(weeklyDigestTick) {
+    if (weeklyDigestTick > 0) {
+      showExpressMode = false
+      settingsSubScreen = SettingsSubScreen.NONE
+      criteriaOpenedFromToday = false
+      requestedAnalysisSubTab = AnalysisTabIndex.SUMMARY
+      currentTab = AppTab.ANALYSIS
+    }
+  }
 
   LaunchedEffect(expressLaunchRequest.tick) {
     if (expressLaunchRequest.tick > 0) {
@@ -426,6 +455,7 @@ fun JournalApp(
           AppTab.TODAY ->
             DailyEntryScreen(
               uiState = uiState,
+              listState = todayListState,
               onPreviousDay = viewModel::previousDay,
               onNextDay = viewModel::nextDay,
               onSelectDate = viewModel::selectDate,
@@ -466,6 +496,8 @@ fun JournalApp(
                 viewModel.applyExperimentAssignmentToDraft(expId, uiState.selectedDate)
                 showMessage("Défi du jour appliqué")
               },
+              onToggleQuestDone = viewModel::toggleQuestDoneForSelectedDate,
+              onDismissCompletedQuestBadge = viewModel::dismissCompletedQuestBadge,
               onOpenRescueSimulator = {
                 requestedAnalysisSubTab = AnalysisTabIndex.N_OF_1_LAB
                 currentTab = AppTab.ANALYSIS
@@ -493,6 +525,7 @@ fun JournalApp(
         AppTab.HISTORY ->
           HistoryScreen(
             uiState = uiState,
+            listState = historyListState,
             onOpenDateInJournal = { date ->
               viewModel.selectDate(date)
               currentTab = AppTab.TODAY
@@ -503,6 +536,7 @@ fun JournalApp(
         AppTab.ANALYSIS ->
           AnalysisScreen(
             uiState = uiState,
+            listState = analysisListState,
             initialSubTabIndex = requestedAnalysisSubTab,
             onSubTabChanged = { requestedAnalysisSubTab = it },
             onSelectTarget = viewModel::setAnalysisTarget,
@@ -548,6 +582,7 @@ fun JournalApp(
                 SettingsSubScreen.NONE ->
                   SettingsScreen(
                     uiState = uiState,
+                    listState = settingsListState,
                     onOpenCriteriaSubScreen = {
                       criteriaOpenedFromToday = false
                       settingsSubScreen = SettingsSubScreen.CRITERIA
@@ -568,6 +603,13 @@ fun JournalApp(
                     onSetReminderEnabled = viewModel::setReminderEnabled,
                     onSetReminderManualTime = viewModel::setReminderManualTime,
                     onTriggerPreviewReminder = viewModel::triggerPreviewReminderNotification,
+                    onSetWeeklyDigestEnabled = viewModel::setWeeklyDigestEnabled,
+                    onTriggerPreviewWeeklyDigest = viewModel::triggerPreviewWeeklyDigest,
+                    onSetAutoBackupEnabled = viewModel::setAutoBackupEnabled,
+                    onSetAutoBackupFolder = viewModel::setAutoBackupFolder,
+                    onRunAutoBackupNow = {
+                      viewModel.runAutoBackupNow { msg -> showMessage(msg) }
+                    },
                     onSetDelimiter = viewModel::setDelimiter,
                     onToggleIncludeMetadata = viewModel::toggleIncludeMetadataInCsv,
                     onPrepareShareFile = viewModel::prepareShareFile,
@@ -600,6 +642,7 @@ fun JournalApp(
                     uiState = uiState,
                     onSetTrackingMode = viewModel::setTrackingMode,
                     onSetCausalRole = viewModel::setCausalRole,
+                    onReorderCriteria = viewModel::reorderCriteria,
                     onAddCustomCriterion = { label, category, low, high, mode, valueType, unit, role ->
                       viewModel.addCustomCriterion(label, category, low, high, mode, valueType, unit, role)
                       showMessage("Critère « $label » ajouté")
@@ -613,6 +656,7 @@ fun JournalApp(
                         }
                       }
                     },
+                    onShowMessage = showMessage,
                     onNavigateBack = navigateBackFromSettingsSub,
                     modifier = contentModifier,
                   )
