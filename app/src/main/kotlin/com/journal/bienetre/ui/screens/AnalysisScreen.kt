@@ -28,7 +28,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -80,6 +82,7 @@ import com.journal.bienetre.model.AnalysisMilestoneProgress
 import com.journal.bienetre.model.CorrelationResult
 import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
+import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
 import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.ui.JournalUiState
 import java.time.LocalDate
@@ -87,7 +90,16 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+object AnalysisTabIndex {
+  const val SUMMARY = 0
+  const val MODEL = 1
+  const val DYNAMICS = 2
+  const val N_OF_1_LAB = 3
+  const val BIAS = 4
+}
+
 private enum class AnalysisSubTab(val label: String) {
+  SUMMARY("Résumé"),
   MODEL("Leviers & Modèle"),
   DYNAMICS_SURPRISES("Dynamiques & Surprises"),
   N_OF_1_LAB("Labo N-of-1 & Simu"),
@@ -118,7 +130,7 @@ fun AnalysisScreen(
   var showDemoConfirm by remember { mutableStateOf(false) }
   var selectedSubTab by remember {
     mutableStateOf(
-      AnalysisSubTab.entries.getOrElse(initialSubTabIndex) { AnalysisSubTab.MODEL }
+      AnalysisSubTab.entries.getOrElse(initialSubTabIndex) { AnalysisSubTab.SUMMARY }
     )
   }
 
@@ -168,6 +180,7 @@ fun AnalysisScreen(
         goal = uiState.analysisGoal,
         biasCorrectionsEnabled = uiState.applyBiasCorrections,
         includeMediatorsInModel = uiState.includeMediatorsInModel,
+        isSummaryMode = selectedSubTab == AnalysisSubTab.SUMMARY,
         report = report,
         milestone = uiState.analysisMilestone,
         isAnalyzing = uiState.isAnalyzing,
@@ -218,52 +231,46 @@ fun AnalysisScreen(
       }
     } else {
       item {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          val rows = listOf(
-            listOf(AnalysisSubTab.MODEL, AnalysisSubTab.DYNAMICS_SURPRISES),
-            listOf(AnalysisSubTab.N_OF_1_LAB, AnalysisSubTab.BIAS_CORRELATIONS),
-          )
-          rows.forEach { rowTabs ->
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              rowTabs.forEach { tab ->
-                val isSelected = selectedSubTab == tab
-                Surface(
-                  color =
-                    if (isSelected) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.surfaceVariant,
-                  shape = RoundedCornerShape(10.dp),
-                  modifier =
-                    Modifier.weight(1f)
-                      .height(42.dp)
-                      .clip(RoundedCornerShape(10.dp))
-                      .clickable {
-                        selectedSubTab = tab
-                        onSubTabChanged(tab.ordinal)
-                      },
-                ) {
-                  Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
-                    Text(
-                      text = tab.label,
-                      style = MaterialTheme.typography.labelMedium,
-                      fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                      color =
-                        if (isSelected) MaterialTheme.colorScheme.onPrimary
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                  }
-                }
-              }
-            }
+        PrimaryScrollableTabRow(
+          selectedTabIndex = selectedSubTab.ordinal,
+          edgePadding = 0.dp,
+          containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+          AnalysisSubTab.entries.forEach { tab ->
+            Tab(
+              selected = selectedSubTab == tab,
+              onClick = {
+                selectedSubTab = tab
+                onSubTabChanged(tab.ordinal)
+              },
+              text = {
+                Text(
+                  text = tab.label,
+                  maxLines = 1,
+                  fontWeight = if (selectedSubTab == tab) FontWeight.Bold else FontWeight.Medium,
+                )
+              },
+            )
           }
         }
       }
 
       when (selectedSubTab) {
+        AnalysisSubTab.SUMMARY -> {
+          item {
+            val plainSummary =
+              remember(report) { Sprint3ZeroFrictionLogic.buildPlainAnalysisSummary(report) }
+            PlainAnalysisSummaryCard(
+              summary = plainSummary,
+              onStartChallenge = onStartExperiment,
+              onOpenScientificDetail = {
+                selectedSubTab = AnalysisSubTab.MODEL
+                onSubTabChanged(AnalysisTabIndex.MODEL)
+              },
+            )
+          }
+        }
+
         AnalysisSubTab.MODEL -> {
           item {
             TemporalTrendChartCard(
@@ -484,12 +491,94 @@ fun AnalysisScreen(
 }
 
 @Composable
+private fun PlainAnalysisSummaryCard(
+  summary: com.journal.bienetre.model.AnalysisPlainSummary,
+  onStartChallenge: (ExperimentCandidateSuggestion) -> Unit,
+  onOpenScientificDetail: () -> Unit,
+) {
+  val icons = listOf("✨", "🎯", "📈")
+  Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Card(
+      colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+      border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Text(
+          text = "Ce que vos journées montrent",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+        )
+        summary.sentences.forEachIndexed { index, sentence ->
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
+          ) {
+            Text(text = icons.getOrElse(index) { "•" })
+            Text(
+              text = sentence,
+              style = MaterialTheme.typography.bodyMedium,
+              modifier = Modifier.weight(1f),
+            )
+          }
+        }
+      }
+    }
+
+    summary.suggestedChallenge?.let { challenge ->
+      Card(
+        colors =
+          CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+          ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Column(
+          modifier = Modifier.padding(14.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = "Défi proposé : ${challenge.title}",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+          )
+          Text(
+            text = challenge.reasonFr,
+            style = MaterialTheme.typography.bodySmall,
+          )
+          Button(
+            onClick = { onStartChallenge(challenge) },
+            modifier = Modifier.fillMaxWidth().height(44.dp),
+            shape = RoundedCornerShape(10.dp),
+          ) {
+            Text("Lancer ce défi (14 jours)")
+          }
+        }
+      }
+    }
+
+    FilledTonalButton(
+      onClick = onOpenScientificDetail,
+      modifier = Modifier.fillMaxWidth().height(46.dp),
+      shape = RoundedCornerShape(12.dp),
+    ) {
+      Text("Voir le détail scientifique")
+    }
+  }
+}
+
+@Composable
 private fun AnalysisControlCard(
   targets: List<Criterion>,
   selectedTargetId: String,
   goal: OptimizationGoal,
   biasCorrectionsEnabled: Boolean,
   includeMediatorsInModel: Boolean,
+  isSummaryMode: Boolean,
   report: TabularRegressionReport?,
   milestone: AnalysisMilestoneProgress,
   isAnalyzing: Boolean,
@@ -513,7 +602,7 @@ private fun AnalysisControlCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Text(
-          text = "Modèle prédictif & Archétypes",
+          text = if (isSummaryMode) "Mes tendances" else "Modèle prédictif & Archétypes",
           style = MaterialTheme.typography.titleMedium,
           fontWeight = FontWeight.Bold,
         )
@@ -551,31 +640,33 @@ private fun AnalysisControlCard(
         }
       }
 
-      LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(OptimizationGoal.entries) { option ->
-          FilterChip(
-            selected = goal == option,
-            onClick = { onSelectGoal(option) },
-            label = { Text(option.labelFr) },
-          )
-        }
-        item {
-          FilterChip(
-            selected = biasCorrectionsEnabled,
-            onClick = onToggleBiasCorrections,
-            label = {
-              Text(if (biasCorrectionsEnabled) "Corrigé des biais ✓" else "Modèle brut")
-            },
-          )
-        }
-        item {
-          FilterChip(
-            selected = !includeMediatorsInModel,
-            onClick = onToggleIncludeMediators,
-            label = {
-              Text(if (!includeMediatorsInModel) "Leviers seuls ✓" else "Avec médiateurs")
-            },
-          )
+      if (!isSummaryMode) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          items(OptimizationGoal.entries) { option ->
+            FilterChip(
+              selected = goal == option,
+              onClick = { onSelectGoal(option) },
+              label = { Text(option.labelFr) },
+            )
+          }
+          item {
+            FilterChip(
+              selected = biasCorrectionsEnabled,
+              onClick = onToggleBiasCorrections,
+              label = {
+                Text(if (biasCorrectionsEnabled) "Corrigé des biais ✓" else "Modèle brut")
+              },
+            )
+          }
+          item {
+            FilterChip(
+              selected = !includeMediatorsInModel,
+              onClick = onToggleIncludeMediators,
+              label = {
+                Text(if (!includeMediatorsInModel) "Leviers seuls ✓" else "Avec médiateurs")
+              },
+            )
+          }
         }
       }
 
@@ -583,25 +674,27 @@ private fun AnalysisControlCard(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           CircularProgressIndicator(modifier = Modifier.height(16.dp).width(16.dp), strokeWidth = 2.dp)
           Text(
-            text = "Recalcul du modèle et de l'audit des biais...",
+            text = if (isSummaryMode) "Mise à jour de votre résumé..." else "Recalcul du modèle et de l'audit des biais...",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
       } else if (report != null && report.reliability != ReliabilityTier.INSUFFICIENT) {
-        val r2Pct = (report.rSquared * 100).roundToInt()
-        val rigorPart = report.biasAudit?.let { " · Rigueur ${it.scientificRigorScore}/100" }.orEmpty()
-        val rawPart =
-          report.rawComparisonRSquared?.let { rawR2 ->
-            val rawPct = (rawR2 * 100).roundToInt()
-            if (rawPct != r2Pct) " (brut $rawPct %)" else ""
-          }.orEmpty()
-        Text(
-          text = "${report.sampleSize} j · R² $r2Pct %$rawPart$rigorPart",
-          style = MaterialTheme.typography.labelMedium,
-          color = MaterialTheme.colorScheme.primary,
-          fontWeight = FontWeight.Bold,
-        )
+        if (!isSummaryMode) {
+          val r2Pct = (report.rSquared * 100).roundToInt()
+          val rigorPart = report.biasAudit?.let { " · Rigueur ${it.scientificRigorScore}/100" }.orEmpty()
+          val rawPart =
+            report.rawComparisonRSquared?.let { rawR2 ->
+              val rawPct = (rawR2 * 100).roundToInt()
+              if (rawPct != r2Pct) " (brut $rawPct %)" else ""
+            }.orEmpty()
+          Text(
+            text = "${report.sampleSize} j · R² $r2Pct %$rawPart$rigorPart",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.Bold,
+          )
+        }
         if (milestone.nextTier != null) {
           Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(

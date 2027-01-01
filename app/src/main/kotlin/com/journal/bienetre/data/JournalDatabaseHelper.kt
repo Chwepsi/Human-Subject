@@ -12,6 +12,7 @@ import com.journal.bienetre.model.DefaultCriteriaCatalog
 import com.journal.bienetre.model.DraftJsonCodec
 import com.journal.bienetre.model.EntryDraft
 import com.journal.bienetre.model.EntryMetadata
+import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.ExperimentStatus
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.TrackingMode
@@ -58,7 +59,8 @@ class JournalDatabaseHelper(
         retrospective_delay_h REAL NOT NULL DEFAULT 0.0,
         submit_minutes_of_day INTEGER NOT NULL DEFAULT -1,
         order_counterbalanced INTEGER NOT NULL DEFAULT 0,
-        passive_sensor_count INTEGER NOT NULL DEFAULT 0
+        passive_sensor_count INTEGER NOT NULL DEFAULT 0,
+        entry_mode TEXT NOT NULL DEFAULT 'full'
       )
       """.trimIndent()
     )
@@ -211,6 +213,9 @@ class JournalDatabaseHelper(
         )
         """.trimIndent()
       )
+    }
+    if (oldVersion < 6) {
+      db.execSQL("ALTER TABLE daily_entries ADD COLUMN entry_mode TEXT NOT NULL DEFAULT 'full'")
     }
   }
 
@@ -385,7 +390,7 @@ class JournalDatabaseHelper(
       """
       SELECT date, comment, updated_at, submitted_at, active_duration_ms, interaction_count,
              edit_count, retrospective_delay_h, submit_minutes_of_day, order_counterbalanced,
-             passive_sensor_count
+             passive_sensor_count, entry_mode
       FROM daily_entries
       ORDER BY date DESC
       """.trimIndent(),
@@ -405,6 +410,7 @@ class JournalDatabaseHelper(
             submitMinutesOfDay = cursor.getInt(8),
             orderCounterbalanced = cursor.getInt(9) == 1,
             passiveSensorCount = cursor.getInt(10),
+            entryMode = EntryMode.fromWire(cursor.getString(11)),
           )
         entries.add(
           DailyEntry(
@@ -594,6 +600,7 @@ class JournalDatabaseHelper(
         put("submit_minutes_of_day", meta.submitMinutesOfDay)
         put("order_counterbalanced", if (meta.orderCounterbalanced) 1 else 0)
         put("passive_sensor_count", meta.passiveSensorCount)
+        put("entry_mode", meta.entryMode.wireValue)
       }
     db.insertWithOnConflict("daily_entries", null, entryValues, SQLiteDatabase.CONFLICT_REPLACE)
 
@@ -751,6 +758,6 @@ class JournalDatabaseHelper(
   companion object {
     const val REAL_DB_NAME = "journal_bien_etre.db"
     const val DEMO_DB_NAME = "journal_bien_etre_demo.db"
-    private const val DB_VERSION = 5
+    private const val DB_VERSION = 6
   }
 }

@@ -52,15 +52,20 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.journal.bienetre.model.EntryMode
+import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
 import com.journal.bienetre.notifications.DailyReminderManager
 import com.journal.bienetre.ui.JournalViewModel
 import com.journal.bienetre.ui.screens.AnalysisScreen
+import com.journal.bienetre.ui.screens.AnalysisTabIndex
 import com.journal.bienetre.ui.screens.CriteriaScreen
 import com.journal.bienetre.ui.screens.CsvExportScreen
 import com.journal.bienetre.ui.screens.DailyEntryScreen
+import com.journal.bienetre.ui.screens.ExpressEntryScreen
 import com.journal.bienetre.ui.screens.HistoryScreen
 import com.journal.bienetre.ui.screens.SettingsScreen
 import com.journal.bienetre.ui.theme.JournalBienEtreTheme
+import com.journal.bienetre.widget.JournalMoodWidgetProvider
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -110,8 +115,14 @@ private enum class SettingsSubScreen {
   CSV_PREVIEW,
 }
 
+data class ExpressLaunchRequest(
+  val tick: Int = 0,
+  val prefilledScore: Int? = null,
+  val entryMode: EntryMode = EntryMode.EXPRESS,
+)
+
 class MainActivity : ComponentActivity() {
-  private var reminderOpenTick by mutableIntStateOf(0)
+  private var launchRequest by mutableStateOf(ExpressLaunchRequest())
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -119,14 +130,12 @@ class MainActivity : ComponentActivity() {
     val showHealthRationale =
       intent?.action == "androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" ||
         intent?.action == "android.intent.action.VIEW_PERMISSION_USAGE"
-    if (intent?.getBooleanExtra(DailyReminderManager.EXTRA_OPEN_TODAY_FROM_REMINDER, false) == true) {
-      reminderOpenTick++
-    }
+    consumeExpressLaunchIntent(intent)
     setContent {
       JournalBienEtreTheme {
         JournalApp(
           initialShowHealthRationale = showHealthRationale,
-          reminderOpenTick = reminderOpenTick,
+          expressLaunchRequest = launchRequest,
         )
       }
     }
@@ -135,9 +144,35 @@ class MainActivity : ComponentActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
-    if (intent.getBooleanExtra(DailyReminderManager.EXTRA_OPEN_TODAY_FROM_REMINDER, false)) {
-      reminderOpenTick++
-    }
+    consumeExpressLaunchIntent(intent)
+  }
+
+  private fun consumeExpressLaunchIntent(intent: Intent?) {
+    if (intent == null) return
+    val fromReminder =
+      intent.getBooleanExtra(DailyReminderManager.EXTRA_OPEN_TODAY_FROM_REMINDER, false)
+    val fromExpressExtra =
+      intent.getBooleanExtra(JournalMoodWidgetProvider.EXTRA_OPEN_EXPRESS_MODE, false)
+    val fromShortcutOrTile =
+      intent.action == JournalMoodWidgetProvider.ACTION_OPEN_EXPRESS_TODAY ||
+        intent.action?.startsWith("com.journal.bienetre.action.WIDGET_SCORE_") == true
+    if (!fromReminder && !fromExpressExtra && !fromShortcutOrTile) return
+
+    val widgetScore =
+      intent.getIntExtra(JournalMoodWidgetProvider.EXTRA_WIDGET_SATISFACTION_SCORE, -1)
+        .takeIf { it in 1..5 }
+    val modeWire = intent.getStringExtra(JournalMoodWidgetProvider.EXTRA_LAUNCH_ENTRY_MODE)
+    val resolvedMode =
+      if (widgetScore != null) EntryMode.WIDGET
+      else if (modeWire != null) EntryMode.fromWire(modeWire)
+      else EntryMode.EXPRESS
+
+    launchRequest =
+      ExpressLaunchRequest(
+        tick = launchRequest.tick + 1,
+        prefilledScore = widgetScore,
+        entryMode = resolvedMode,
+      )
   }
 }
 
@@ -145,24 +180,47 @@ class MainActivity : ComponentActivity() {
 fun JournalApp(
   viewModel: JournalViewModel = viewModel(),
   initialShowHealthRationale: Boolean = false,
-  reminderOpenTick: Int = 0,
+  expressLaunchRequest: ExpressLaunchRequest = ExpressLaunchRequest(),
 ) {
   val uiState by viewModel.uiState.collectAsState()
   var currentTab by rememberSaveable { mutableStateOf(AppTab.TODAY) }
   var settingsSubScreen by rememberSaveable { mutableStateOf(SettingsSubScreen.NONE) }
   var criteriaOpenedFromToday by rememberSaveable { mutableStateOf(false) }
-  var requestedAnalysisSubTab by rememberSaveable { mutableIntStateOf(0) }
+  var requestedAnalysisSubTab by rememberSaveable { mutableIntStateOf(AnalysisTabIndex.SUMMARY) }
   var showHealthRationaleDialog by rememberSaveable { mutableStateOf(initialShowHealthRationale) }
   var showUnsavedEditBackDialog by remember { mutableStateOf(false) }
+  var showExpressMode by rememberSaveable { mutableStateOf(false) }
+  var expressStartIndex by rememberSaveable { mutableIntStateOf(0) }
+  var expressEntryMode by rememberSaveable { mutableStateOf(EntryMode.EXPRESS) }
+  var scrollToOptionalTick by rememberSaveable { mutableIntStateOf(0) }
   val snackbarHostState = remember { SnackbarHostState() }
   val scope = rememberCoroutineScope()
 
-  LaunchedEffect(reminderOpenTick) {
-    if (reminderOpenTick > 0) {
-      viewModel.handleOpenedFromReminder()
+  LaunchedEffect(expressLaunchRequest.tick) {
+    if (expressLaunchRequest.tick > 0) {
+      val ready =
+        viewModel.prepareExpressLaunch(
+          prefilledSatisfactionScore = expressLaunchRequest.prefilledScore,
+          launchMode = expressLaunchRequest.entryMode,
+        )
       settingsSubScreen = SettingsSubScreen.NONE
       criteriaOpenedFromToday = false
       currentTab = AppTab.TODAY
+      if (ready) {
+        val after = viewModel.uiState.value
+        val skipId =
+          if (expressLaunchRequest.prefilledScore != null) "satisfaction" else null
+        expressStartIndex =
+          Sprint3ZeroFrictionLogic.resolveExpressStartIndex(
+            requiredCriteria = after.requiredCriteria,
+            draftValues = after.draftValues,
+            skipCriterionId = skipId,
+          )
+        expressEntryMode = expressLaunchRequest.entryMode
+        showExpressMode = true
+      } else {
+        showExpressMode = false
+      }
     }
   }
 
@@ -306,24 +364,26 @@ fun JournalApp(
     modifier = Modifier.fillMaxSize(),
     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     bottomBar = {
-      NavigationBar {
-        AppTab.entries.forEach { tab ->
-          NavigationBarItem(
-            selected = currentTab == tab,
-            onClick = {
-              if (tab == AppTab.SETTINGS && currentTab == AppTab.SETTINGS) {
-                settingsSubScreen = SettingsSubScreen.NONE
-                criteriaOpenedFromToday = false
-              } else {
-                if (tab != AppTab.SETTINGS) {
+      if (!showExpressMode) {
+        NavigationBar {
+          AppTab.entries.forEach { tab ->
+            NavigationBarItem(
+              selected = currentTab == tab,
+              onClick = {
+                if (tab == AppTab.SETTINGS && currentTab == AppTab.SETTINGS) {
+                  settingsSubScreen = SettingsSubScreen.NONE
                   criteriaOpenedFromToday = false
+                } else {
+                  if (tab != AppTab.SETTINGS) {
+                    criteriaOpenedFromToday = false
+                  }
+                  currentTab = tab
                 }
-                currentTab = tab
-              }
-            },
-            icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
-            label = { Text(tab.label) },
-          )
+              },
+              icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
+              label = { Text(tab.label) },
+            )
+          }
         }
       }
     },
@@ -340,63 +400,95 @@ fun JournalApp(
       }
 
       val contentModifier = Modifier.weight(1f).fillMaxWidth()
-      when (currentTab) {
-        AppTab.TODAY ->
-          DailyEntryScreen(
-            uiState = uiState,
-            onPreviousDay = viewModel::previousDay,
-            onNextDay = viewModel::nextDay,
-            onSelectDate = viewModel::selectDate,
-            onToggleDiscreteValue = viewModel::toggleDiscreteValue,
-            onSetRawValue = viewModel::setRawValue,
-            onClearValue = viewModel::clearValue,
-            onSetComment = viewModel::setComment,
-            onFlagMissingRequired = viewModel::flagMissingRequiredFields,
-            onSaveEntry = { viewModel.saveCurrentEntry() },
-            onStartEditing = viewModel::startEditingExisting,
-            onCancelEditing = viewModel::cancelEditingExisting,
-            onDeleteEntry = { dateIso ->
-              val deleted = viewModel.deleteEntryWithBackup(dateIso)
-              if (deleted != null) {
-                showUndoableMessage("Entrée supprimée") {
-                  viewModel.restoreDeletedEntry(deleted)
+      if (showExpressMode) {
+        ExpressEntryScreen(
+          uiState = uiState,
+          initialStepIndex = expressStartIndex,
+          entryMode = expressEntryMode,
+          onSelectDiscreteValue = viewModel::toggleDiscreteValue,
+          onSetRawValue = viewModel::setRawValue,
+          onAutoSave = { mode -> viewModel.saveCurrentEntry(entryModeOverride = mode) },
+          onOpenOptionalCriteria = {
+            showExpressMode = false
+            viewModel.startEditingExisting()
+            scrollToOptionalTick++
+          },
+          onAppendPostSaveNote = { text, isTag ->
+            viewModel.appendQuickNoteAfterExpressSave(text, isTag = isTag)
+          },
+          onExitToFullForm = { showExpressMode = false },
+          onFinish = { showExpressMode = false },
+          onShowMessage = showMessage,
+          modifier = contentModifier,
+        )
+      } else {
+        when (currentTab) {
+          AppTab.TODAY ->
+            DailyEntryScreen(
+              uiState = uiState,
+              onPreviousDay = viewModel::previousDay,
+              onNextDay = viewModel::nextDay,
+              onSelectDate = viewModel::selectDate,
+              onToggleDiscreteValue = viewModel::toggleDiscreteValue,
+              onSetRawValue = viewModel::setRawValue,
+              onClearValue = viewModel::clearValue,
+              onSetComment = viewModel::setComment,
+              onFlagMissingRequired = viewModel::flagMissingRequiredFields,
+              onSaveEntry = { viewModel.saveCurrentEntry() },
+              onStartEditing = viewModel::startEditingExisting,
+              onCancelEditing = viewModel::cancelEditingExisting,
+              onDeleteEntry = { dateIso ->
+                val deleted = viewModel.deleteEntryWithBackup(dateIso)
+                if (deleted != null) {
+                  showUndoableMessage("Entrée supprimée") {
+                    viewModel.restoreDeletedEntry(deleted)
+                  }
                 }
-              }
-            },
-            onOpenCriteriaTab = {
-              criteriaOpenedFromToday = true
-              settingsSubScreen = SettingsSubScreen.CRITERIA
-              currentTab = AppTab.SETTINGS
-            },
-            onSyncPassiveSensors = {
-              viewModel.syncPassiveSensorsForSelectedDate { msg -> showMessage(msg) }
-            },
-            onRefreshPassiveCapabilities = viewModel::refreshPassiveCapabilities,
-            onHealthPermissionsUpdated = {
-              viewModel.onHealthPermissionsUpdated { msg -> showMessage(msg) }
-            },
-            onSetWeatherCity = viewModel::setWeatherCityPreset,
-            onAcceptPassiveConflict = viewModel::acceptPassiveConflictSuggestion,
-            onDismissPassiveConflict = viewModel::dismissPassiveConflictSuggestion,
-            onAcceptUntrackedPassiveProposal = viewModel::acceptUntrackedPassiveProposal,
-            onDeclineUntrackedPassiveProposal = viewModel::declineUntrackedPassiveProposal,
-            onApplyExperimentToDraft = { expId ->
-              viewModel.applyExperimentAssignmentToDraft(expId, uiState.selectedDate)
-              showMessage("Défi du jour appliqué")
-            },
-            onOpenRescueSimulator = {
-              requestedAnalysisSubTab = 2
-              currentTab = AppTab.ANALYSIS
-            },
-            onShowMessage = showMessage,
-            onOpenHistoryTab = { currentTab = AppTab.HISTORY },
-            onOpenAnalysisTab = { currentTab = AppTab.ANALYSIS },
-            onStartGuidedCatchUp = viewModel::startGuidedCatchUp,
-            onToggleShortCatchUpMode = viewModel::setShortCatchUpMode,
-            onDismissCatchUpBanner = viewModel::dismissCatchUpBanner,
-            onDismissSaveClosure = viewModel::dismissSaveClosure,
-            modifier = contentModifier,
-          )
+              },
+              onOpenCriteriaTab = {
+                criteriaOpenedFromToday = true
+                settingsSubScreen = SettingsSubScreen.CRITERIA
+                currentTab = AppTab.SETTINGS
+              },
+              onSyncPassiveSensors = {
+                viewModel.syncPassiveSensorsForSelectedDate { msg -> showMessage(msg) }
+              },
+              onRefreshPassiveCapabilities = viewModel::refreshPassiveCapabilities,
+              onHealthPermissionsUpdated = {
+                viewModel.onHealthPermissionsUpdated { msg -> showMessage(msg) }
+              },
+              onSetWeatherCity = viewModel::setWeatherCityPreset,
+              onAcceptPassiveConflict = viewModel::acceptPassiveConflictSuggestion,
+              onDismissPassiveConflict = viewModel::dismissPassiveConflictSuggestion,
+              onAcceptUntrackedPassiveProposal = viewModel::acceptUntrackedPassiveProposal,
+              onDeclineUntrackedPassiveProposal = viewModel::declineUntrackedPassiveProposal,
+              onApplyExperimentToDraft = { expId ->
+                viewModel.applyExperimentAssignmentToDraft(expId, uiState.selectedDate)
+                showMessage("Défi du jour appliqué")
+              },
+              onOpenRescueSimulator = {
+                requestedAnalysisSubTab = AnalysisTabIndex.N_OF_1_LAB
+                currentTab = AppTab.ANALYSIS
+              },
+              onShowMessage = showMessage,
+              onOpenHistoryTab = { currentTab = AppTab.HISTORY },
+              onOpenAnalysisTab = { currentTab = AppTab.ANALYSIS },
+              onStartGuidedCatchUp = viewModel::startGuidedCatchUp,
+              onToggleShortCatchUpMode = viewModel::setShortCatchUpMode,
+              onDismissCatchUpBanner = viewModel::dismissCatchUpBanner,
+              onDismissSaveClosure = viewModel::dismissSaveClosure,
+              onOpenExpressMode = {
+                expressStartIndex =
+                  Sprint3ZeroFrictionLogic.resolveExpressStartIndex(
+                    requiredCriteria = uiState.requiredCriteria,
+                    draftValues = uiState.draftValues,
+                  )
+                expressEntryMode = EntryMode.EXPRESS
+                showExpressMode = true
+              },
+              scrollToOptionalTick = scrollToOptionalTick,
+              modifier = contentModifier,
+            )
 
         AppTab.HISTORY ->
           HistoryScreen(
@@ -451,91 +543,92 @@ fun JournalApp(
             modifier = contentModifier,
           )
 
-        AppTab.SETTINGS ->
-          when (settingsSubScreen) {
-            SettingsSubScreen.NONE ->
-              SettingsScreen(
-                uiState = uiState,
-                onOpenCriteriaSubScreen = {
-                  criteriaOpenedFromToday = false
-                  settingsSubScreen = SettingsSubScreen.CRITERIA
-                },
-                onOpenCsvPreviewSubScreen = {
-                  settingsSubScreen = SettingsSubScreen.CSV_PREVIEW
-                },
-                onToggleAutoSyncSensors = viewModel::toggleAutoSyncSensors,
-                onSyncPassiveSensorsNow = {
-                  viewModel.syncPassiveSensorsForSelectedDate { msg -> showMessage(msg) }
-                },
-                onRefreshPassiveCapabilities = viewModel::refreshPassiveCapabilities,
-                onHealthPermissionsUpdated = {
-                  viewModel.onHealthPermissionsUpdated { msg -> showMessage(msg) }
-                },
-                onSetWeatherCity = viewModel::setWeatherCityPreset,
-                onRefreshReminderCapabilities = viewModel::refreshReminderCapabilities,
-                onSetReminderEnabled = viewModel::setReminderEnabled,
-                onSetReminderManualTime = viewModel::setReminderManualTime,
-                onTriggerPreviewReminder = viewModel::triggerPreviewReminderNotification,
-                onSetDelimiter = viewModel::setDelimiter,
-                onToggleIncludeMetadata = viewModel::toggleIncludeMetadataInCsv,
-                onPrepareShareFile = viewModel::prepareShareFile,
-                onImportCsvContent = viewModel::importCsvContent,
-                onToggleAntiBiasOrder = viewModel::toggleAntiBiasOrder,
-                onToggleAutoAdvance = viewModel::toggleAutoAdvance,
-                onToggleBiasCorrections = viewModel::toggleApplyBiasCorrections,
-                onLoadDemoData = {
-                  viewModel.loadDemoData90Days()
-                  showMessage("Mode démo activé (90 journées fictives)")
-                },
-                onExitDemoMode = {
-                  viewModel.exitDemoMode()
-                  showMessage("Mode démo quitté — vos données réelles sont intactes")
-                },
-                onClearAllEntries = {
-                  val backup = viewModel.clearAllEntriesWithBackup()
-                  if (backup != null) {
-                    showUndoableMessage("Entrées supprimées") {
-                      viewModel.restoreClearedEntries(backup)
-                    }
-                  }
-                },
-                onShowMessage = showMessage,
-                modifier = contentModifier,
-              )
+            AppTab.SETTINGS ->
+              when (settingsSubScreen) {
+                SettingsSubScreen.NONE ->
+                  SettingsScreen(
+                    uiState = uiState,
+                    onOpenCriteriaSubScreen = {
+                      criteriaOpenedFromToday = false
+                      settingsSubScreen = SettingsSubScreen.CRITERIA
+                    },
+                    onOpenCsvPreviewSubScreen = {
+                      settingsSubScreen = SettingsSubScreen.CSV_PREVIEW
+                    },
+                    onToggleAutoSyncSensors = viewModel::toggleAutoSyncSensors,
+                    onSyncPassiveSensorsNow = {
+                      viewModel.syncPassiveSensorsForSelectedDate { msg -> showMessage(msg) }
+                    },
+                    onRefreshPassiveCapabilities = viewModel::refreshPassiveCapabilities,
+                    onHealthPermissionsUpdated = {
+                      viewModel.onHealthPermissionsUpdated { msg -> showMessage(msg) }
+                    },
+                    onSetWeatherCity = viewModel::setWeatherCityPreset,
+                    onRefreshReminderCapabilities = viewModel::refreshReminderCapabilities,
+                    onSetReminderEnabled = viewModel::setReminderEnabled,
+                    onSetReminderManualTime = viewModel::setReminderManualTime,
+                    onTriggerPreviewReminder = viewModel::triggerPreviewReminderNotification,
+                    onSetDelimiter = viewModel::setDelimiter,
+                    onToggleIncludeMetadata = viewModel::toggleIncludeMetadataInCsv,
+                    onPrepareShareFile = viewModel::prepareShareFile,
+                    onImportCsvContent = viewModel::importCsvContent,
+                    onToggleAntiBiasOrder = viewModel::toggleAntiBiasOrder,
+                    onToggleAutoAdvance = viewModel::toggleAutoAdvance,
+                    onToggleBiasCorrections = viewModel::toggleApplyBiasCorrections,
+                    onLoadDemoData = {
+                      viewModel.loadDemoData90Days()
+                      showMessage("Mode démo activé (90 journées fictives)")
+                    },
+                    onExitDemoMode = {
+                      viewModel.exitDemoMode()
+                      showMessage("Mode démo quitté — vos données réelles sont intactes")
+                    },
+                    onClearAllEntries = {
+                      val backup = viewModel.clearAllEntriesWithBackup()
+                      if (backup != null) {
+                        showUndoableMessage("Entrées supprimées") {
+                          viewModel.restoreClearedEntries(backup)
+                        }
+                      }
+                    },
+                    onShowMessage = showMessage,
+                    modifier = contentModifier,
+                  )
 
-            SettingsSubScreen.CRITERIA ->
-              CriteriaScreen(
-                uiState = uiState,
-                onSetTrackingMode = viewModel::setTrackingMode,
-                onSetCausalRole = viewModel::setCausalRole,
-                onAddCustomCriterion = { label, category, low, high, mode, valueType, unit, role ->
-                  viewModel.addCustomCriterion(label, category, low, high, mode, valueType, unit, role)
-                  showMessage("Critère « $label » ajouté")
-                },
-                onDeleteCustomCriterion = { id ->
-                  val backup = viewModel.deleteCustomCriterionWithBackup(id)
-                  if (backup != null) {
-                    showUndoableMessage("Critère « ${backup.criterion.label} » supprimé") {
-                      viewModel.restoreCustomCriterion(backup)
-                      showMessage("Critère « ${backup.criterion.label} » restauré")
-                    }
-                  }
-                },
-                onNavigateBack = navigateBackFromSettingsSub,
-                modifier = contentModifier,
-              )
+                SettingsSubScreen.CRITERIA ->
+                  CriteriaScreen(
+                    uiState = uiState,
+                    onSetTrackingMode = viewModel::setTrackingMode,
+                    onSetCausalRole = viewModel::setCausalRole,
+                    onAddCustomCriterion = { label, category, low, high, mode, valueType, unit, role ->
+                      viewModel.addCustomCriterion(label, category, low, high, mode, valueType, unit, role)
+                      showMessage("Critère « $label » ajouté")
+                    },
+                    onDeleteCustomCriterion = { id ->
+                      val backup = viewModel.deleteCustomCriterionWithBackup(id)
+                      if (backup != null) {
+                        showUndoableMessage("Critère « ${backup.criterion.label} » supprimé") {
+                          viewModel.restoreCustomCriterion(backup)
+                          showMessage("Critère « ${backup.criterion.label} » restauré")
+                        }
+                      }
+                    },
+                    onNavigateBack = navigateBackFromSettingsSub,
+                    modifier = contentModifier,
+                  )
 
-            SettingsSubScreen.CSV_PREVIEW ->
-              CsvExportScreen(
-                uiState = uiState,
-                onSetDelimiter = viewModel::setDelimiter,
-                onToggleIncludeMetadata = viewModel::toggleIncludeMetadataInCsv,
-                onPrepareShareFile = viewModel::prepareShareFile,
-                onImportCsvContent = viewModel::importCsvContent,
-                onShowMessage = showMessage,
-                onNavigateBack = navigateBackFromSettingsSub,
-                modifier = contentModifier,
-              )
+                SettingsSubScreen.CSV_PREVIEW ->
+                  CsvExportScreen(
+                    uiState = uiState,
+                    onSetDelimiter = viewModel::setDelimiter,
+                    onToggleIncludeMetadata = viewModel::toggleIncludeMetadataInCsv,
+                    onPrepareShareFile = viewModel::prepareShareFile,
+                    onImportCsvContent = viewModel::importCsvContent,
+                    onShowMessage = showMessage,
+                    onNavigateBack = navigateBackFromSettingsSub,
+                    modifier = contentModifier,
+                  )
+              }
           }
       }
     }

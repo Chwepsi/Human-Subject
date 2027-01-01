@@ -68,6 +68,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -95,6 +96,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.journal.bienetre.data.PassiveCapabilitiesStatus
 import com.journal.bienetre.data.PassiveCollectorManager
 import com.journal.bienetre.model.AnalysisMilestoneProgress
@@ -105,8 +107,10 @@ import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.DailyFormFlowLogic
 import com.journal.bienetre.model.NOf1Experiment
+import com.journal.bienetre.model.ObjectiveQuickFillHints
 import com.journal.bienetre.model.PassiveValueSuggestion
 import com.journal.bienetre.model.SaveClosureSnapshot
+import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
 import com.journal.bienetre.model.TimeDurationSmartDefault
 import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.ui.JournalUiState
@@ -257,6 +261,8 @@ fun DailyEntryScreen(
   onToggleShortCatchUpMode: (Boolean) -> Unit = {},
   onDismissCatchUpBanner: () -> Unit = {},
   onDismissSaveClosure: () -> Unit = {},
+  onOpenExpressMode: () -> Unit = {},
+  scrollToOptionalTick: Int = 0,
   modifier: Modifier = Modifier,
 ) {
   var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -277,6 +283,23 @@ fun DailyEntryScreen(
         .associate { crit ->
           crit.id to
             CriterionSmartDefaults.computeForCriterion(
+              criterion = crit,
+              selectedDate = uiState.selectedDate,
+              entriesByDate = uiState.entriesByDate,
+            )
+        }
+    }
+
+  val objectiveQuickFills =
+    remember(uiState.criteria, uiState.entriesByDate, uiState.selectedDate) {
+      uiState.criteria
+        .filter {
+          it.valueType != CriterionValueType.SCALE_5 &&
+            it.valueType != CriterionValueType.BOOLEAN
+        }
+        .associate { crit ->
+          crit.id to
+            Sprint3ZeroFrictionLogic.computeObjectiveQuickFill(
               criterion = crit,
               selectedDate = uiState.selectedDate,
               entriesByDate = uiState.entriesByDate,
@@ -423,6 +446,15 @@ fun DailyEntryScreen(
     val idx = lazyItemKeys.indexOf("crit_$criterionId")
     if (idx >= 0) {
       scope.launch { listState.animateScrollToItem(idx) }
+    }
+  }
+
+  LaunchedEffect(scrollToOptionalTick) {
+    if (scrollToOptionalTick > 0) {
+      val idx = lazyItemKeys.indexOf("opt_header")
+      if (idx >= 0) {
+        listState.animateScrollToItem(idx)
+      }
     }
   }
 
@@ -635,6 +667,8 @@ fun DailyEntryScreen(
             SectionHeader(
               title = "Nécessaires (${uiState.requiredCriteria.size})",
               showCriteriaLink = !uiState.isEffectiveOrderRandomized,
+              showExpressButton = uiState.isFormVisible && totalRequired > 0,
+              onOpenExpressMode = onOpenExpressMode,
               onOpenCriteriaTab = onOpenCriteriaTab,
             )
           }
@@ -647,6 +681,7 @@ fun DailyEntryScreen(
               passiveSourceBadge = uiState.passiveSourceBadgesForDraft[criterion.id],
               passiveConflictSuggestion = uiState.passiveConflictSuggestionsForDraft[criterion.id],
               smartDefault = smartDefaults[criterion.id],
+              quickFillHints = objectiveQuickFills[criterion.id] ?: ObjectiveQuickFillHints(),
               textSuggestions = textSuggestions[criterion.id].orEmpty(),
               onToggleDiscrete = { v -> onDiscreteTap(criterion, v) },
               onSetRawValue = { v -> onSetRawValue(criterion.id, v) },
@@ -663,6 +698,8 @@ fun DailyEntryScreen(
               title = "Facultatifs (${uiState.optionalCriteria.size})",
               showCriteriaLink =
                 uiState.requiredCriteria.isEmpty() && !uiState.isEffectiveOrderRandomized,
+              showExpressButton = false,
+              onOpenExpressMode = onOpenExpressMode,
               onOpenCriteriaTab = onOpenCriteriaTab,
             )
           }
@@ -675,6 +712,7 @@ fun DailyEntryScreen(
               passiveSourceBadge = uiState.passiveSourceBadgesForDraft[criterion.id],
               passiveConflictSuggestion = uiState.passiveConflictSuggestionsForDraft[criterion.id],
               smartDefault = smartDefaults[criterion.id],
+              quickFillHints = objectiveQuickFills[criterion.id] ?: ObjectiveQuickFillHints(),
               textSuggestions = textSuggestions[criterion.id].orEmpty(),
               onToggleDiscrete = { v -> onDiscreteTap(criterion, v) },
               onSetRawValue = { v -> onSetRawValue(criterion.id, v) },
@@ -696,36 +734,57 @@ fun DailyEntryScreen(
         }
 
         item(key = "free_note") {
-          OutlinedTextField(
-            value = uiState.draftComment,
-            onValueChange = onSetComment,
-            label = { Text("Note libre (facultatif)") },
-            placeholder = { Text("Contexte de la journée, événement marquant, ressenti...") },
-            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-            trailingIcon = {
-              IconButton(
-                onClick = {
-                  val intent =
-                    Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                      putExtra(
-                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
-                      )
-                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.FRENCH.toLanguageTag())
-                      putExtra(RecognizerIntent.EXTRA_PROMPT, "Dicter votre note du jour")
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(
+              value = uiState.draftComment,
+              onValueChange = onSetComment,
+              label = { Text("Note libre (facultatif)") },
+              placeholder = { Text("Contexte de la journée, événement marquant, ressenti...") },
+              keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+              trailingIcon = {
+                IconButton(
+                  onClick = {
+                    val intent =
+                      Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(
+                          RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                        )
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.FRENCH.toLanguageTag())
+                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Dicter votre note du jour")
+                      }
+                    runCatching { speechLauncher.launch(intent) }.onFailure {
+                      onShowMessage("Dictée vocale indisponible sur cet appareil")
                     }
-                  runCatching { speechLauncher.launch(intent) }.onFailure {
-                    onShowMessage("Dictée vocale indisponible sur cet appareil")
                   }
+                ) {
+                  Icon(imageVector = MicIcon, contentDescription = "Dicter la note")
                 }
-              ) {
-                Icon(imageVector = MicIcon, contentDescription = "Dicter la note")
+              },
+              minLines = 2,
+              maxLines = 4,
+              modifier = Modifier.fillMaxWidth(),
+            )
+
+            val quickTags = uiState.quickNoteTags
+            if (quickTags.isNotEmpty()) {
+              LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(quickTags, key = { "qtag_$it" }) { tag ->
+                  val present = Sprint3ZeroFrictionLogic.isQuickTagPresent(uiState.draftComment, tag)
+                  FilterChip(
+                    selected = present,
+                    onClick = {
+                      view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                      onSetComment(
+                        Sprint3ZeroFrictionLogic.appendQuickTagToNote(uiState.draftComment, tag)
+                      )
+                    },
+                    label = { Text(if (present) "✓ $tag" else "+ $tag") },
+                  )
+                }
               }
-            },
-            minLines = 2,
-            maxLines = 4,
-            modifier = Modifier.fillMaxWidth(),
-          )
+            }
+          }
         }
       }
 
@@ -970,6 +1029,8 @@ private fun CompactJournalHeader(
 private fun SectionHeader(
   title: String,
   showCriteriaLink: Boolean,
+  showExpressButton: Boolean = false,
+  onOpenExpressMode: () -> Unit = {},
   onOpenCriteriaTab: () -> Unit,
 ) {
   Row(
@@ -983,17 +1044,39 @@ private fun SectionHeader(
       fontWeight = FontWeight.Bold,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    if (showCriteriaLink) {
-      Text(
-        text = "Critères",
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.primary,
-        fontWeight = FontWeight.SemiBold,
-        modifier =
-          Modifier.clip(RoundedCornerShape(8.dp))
-            .clickable { onOpenCriteriaTab() }
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-      )
+    Row(
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      if (showExpressButton) {
+        Surface(
+          color = MaterialTheme.colorScheme.primaryContainer,
+          shape = RoundedCornerShape(999.dp),
+          modifier =
+            Modifier.clip(RoundedCornerShape(999.dp))
+              .clickable { onOpenExpressMode() },
+        ) {
+          Text(
+            text = "⚡ Express",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+          )
+        }
+      }
+      if (showCriteriaLink) {
+        Text(
+          text = "Critères",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.primary,
+          fontWeight = FontWeight.SemiBold,
+          modifier =
+            Modifier.clip(RoundedCornerShape(8.dp))
+              .clickable { onOpenCriteriaTab() }
+              .padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+      }
     }
   }
 }
@@ -1074,6 +1157,7 @@ private fun CriterionInputCard(
   passiveSourceBadge: String? = null,
   passiveConflictSuggestion: PassiveValueSuggestion? = null,
   smartDefault: TimeDurationSmartDefault? = null,
+  quickFillHints: ObjectiveQuickFillHints = ObjectiveQuickFillHints(),
   textSuggestions: List<String>,
   onToggleDiscrete: (String) -> Unit,
   onSetRawValue: (String) -> Unit,
@@ -1188,7 +1272,7 @@ private fun CriterionInputCard(
                 val isSelected = selectedScore == value
                 val bgColor =
                   if (isSelected) scoreContainerColor(value)
-                  else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                  else scoreSoftBackgroundColor(value).copy(alpha = 0.45f)
                 val textColor =
                   if (isSelected) scoreOnContainerColor(value)
                   else MaterialTheme.colorScheme.onSurface
@@ -1198,10 +1282,10 @@ private fun CriterionInputCard(
                   shape = RoundedCornerShape(10.dp),
                   border =
                     if (isSelected) null
-                    else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    else BorderStroke(1.dp, scoreContainerColor(value).copy(alpha = 0.35f)),
                   modifier =
                     Modifier.weight(1f)
-                      .height(44.dp)
+                      .height(56.dp)
                       .semantics {
                         contentDescription = "${criterion.label} note $value sur 5"
                         selected = isSelected
@@ -1212,10 +1296,18 @@ private fun CriterionInputCard(
                         onLongClick = { if (isSelected) onClearValue() },
                       ),
                 ) {
-                  Box(contentAlignment = Alignment.Center) {
+                  Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                  ) {
+                    Text(
+                      text = Sprint3ZeroFrictionLogic.scaleEmoji(value),
+                      fontSize = 18.sp,
+                    )
                     Text(
                       text = value.toString(),
-                      style = MaterialTheme.typography.titleMedium,
+                      style = MaterialTheme.typography.labelMedium,
                       fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                       color = textColor,
                     )
@@ -1304,6 +1396,7 @@ private fun CriterionInputCard(
             criterion = criterion,
             rawValue = rawValue,
             smartDefault = smartDefault ?: TimeDurationSmartDefault(21 * 60, null, false),
+            quickFillHints = quickFillHints,
             onSetRawValue = onSetRawValue,
             onClearValue = onClearValue,
           )
@@ -1314,6 +1407,7 @@ private fun CriterionInputCard(
             criterion = criterion,
             rawValue = rawValue,
             smartDefault = smartDefault ?: TimeDurationSmartDefault(60, null, false),
+            quickFillHints = quickFillHints,
             onSetRawValue = onSetRawValue,
             onClearValue = onClearValue,
           )
@@ -1323,6 +1417,7 @@ private fun CriterionInputCard(
           NumberInputRow(
             criterion = criterion,
             rawValue = rawValue.orEmpty(),
+            quickFillHints = quickFillHints,
             onSetRawValue = onSetRawValue,
             onClearValue = onClearValue,
           )
@@ -1332,6 +1427,7 @@ private fun CriterionInputCard(
           TextInputBlock(
             criterion = criterion,
             rawValue = rawValue.orEmpty(),
+            quickFillHints = quickFillHints,
             suggestions = textSuggestions,
             onSetRawValue = onSetRawValue,
             onClearValue = onClearValue,
@@ -1684,6 +1780,7 @@ private fun TimeOfDayInputRow(
   criterion: Criterion,
   rawValue: String?,
   smartDefault: TimeDurationSmartDefault,
+  quickFillHints: ObjectiveQuickFillHints,
   onSetRawValue: (String) -> Unit,
   onClearValue: () -> Unit,
 ) {
@@ -1757,45 +1854,25 @@ private fun TimeOfDayInputRow(
 
     if (currentMinutes == null) {
       val refMinutes = smartDefault.yesterdayMinutes ?: smartDefault.defaultMinutes
-      val primaryChipLabel =
-        when {
-          smartDefault.yesterdayMinutes != null ->
-            "Comme hier (${formatClock(smartDefault.yesterdayMinutes)})"
-          smartDefault.hasHistory -> "Habituel (${formatClock(smartDefault.defaultMinutes)})"
-          else -> formatClock(smartDefault.defaultMinutes)
-        }
-      LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        item {
-          SuggestionChip(
-            onClick = { onSetRawValue(ValueFormatters.minutesToHhMm(refMinutes)) },
-            label = { Text(primaryChipLabel) },
-          )
-        }
-        item {
-          SuggestionChip(
-            onClick = {
-              val prev = ((refMinutes - 15) % 1440 + 1440) % 1440
-              onSetRawValue(ValueFormatters.minutesToHhMm(prev))
-            },
-            label = { Text("-15 min") },
-          )
-        }
-        item {
-          SuggestionChip(
-            onClick = {
-              val next = (refMinutes + 15) % 1440
-              onSetRawValue(ValueFormatters.minutesToHhMm(next))
-            },
-            label = { Text("+15 min") },
-          )
-        }
-      }
-    } else if (
-      smartDefault.yesterdayMinutes != null && currentMinutes != smartDefault.yesterdayMinutes
-    ) {
-      SuggestionChip(
-        onClick = { onSetRawValue(ValueFormatters.minutesToHhMm(smartDefault.yesterdayMinutes)) },
-        label = { Text("Comme hier (${formatClock(smartDefault.yesterdayMinutes)})") },
+      ObjectiveQuickFillChipsRow(
+        hints = quickFillHints,
+        currentRawValue = rawValue,
+        onSelectRawValue = onSetRawValue,
+        fallbackChipLabel =
+          if (quickFillHints.yesterday == null && quickFillHints.habitual == null) {
+            formatClock(smartDefault.defaultMinutes) to ValueFormatters.minutesToHhMm(refMinutes)
+          } else null,
+        extraChips =
+          listOf(
+            "-15 min" to ValueFormatters.minutesToHhMm(((refMinutes - 15) % 1440 + 1440) % 1440),
+            "+15 min" to ValueFormatters.minutesToHhMm((refMinutes + 15) % 1440),
+          ),
+      )
+    } else {
+      ObjectiveQuickFillChipsRow(
+        hints = quickFillHints,
+        currentRawValue = rawValue,
+        onSelectRawValue = onSetRawValue,
       )
     }
   }
@@ -1806,6 +1883,7 @@ private fun DurationInputRow(
   criterion: Criterion,
   rawValue: String?,
   smartDefault: TimeDurationSmartDefault,
+  quickFillHints: ObjectiveQuickFillHints,
   onSetRawValue: (String) -> Unit,
   onClearValue: () -> Unit,
 ) {
@@ -1934,50 +2012,58 @@ private fun DurationInputRow(
     )
   }
 
-  Row(
-    modifier = Modifier.fillMaxWidth(),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    FilledTonalButton(
-      onClick = { showDurationDialog = true },
-      modifier = Modifier.weight(1f).height(44.dp),
-      shape = RoundedCornerShape(10.dp),
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
     ) {
-      Text(
-        text =
-          if (currentMinutes != null) ValueFormatters.formatForDisplay(criterion, rawValue)
-          else "Choisir une durée",
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.Bold,
-      )
+      FilledTonalButton(
+        onClick = { showDurationDialog = true },
+        modifier = Modifier.weight(1f).height(44.dp),
+        shape = RoundedCornerShape(10.dp),
+      ) {
+        Text(
+          text =
+            if (currentMinutes != null) ValueFormatters.formatForDisplay(criterion, rawValue)
+            else "Choisir une durée",
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.Bold,
+        )
+      }
+
+      if (currentMinutes != null) {
+        OutlinedButton(
+          onClick = {
+            val next = (currentMinutes - 15).coerceAtLeast(0)
+            onSetRawValue(ValueFormatters.minutesToHhMm(next))
+          },
+          modifier = Modifier.height(44.dp),
+          contentPadding = PaddingValues(horizontal = 10.dp),
+        ) {
+          Text("-15m")
+        }
+        OutlinedButton(
+          onClick = {
+            val next = (currentMinutes + 15).coerceAtMost(1440)
+            onSetRawValue(ValueFormatters.minutesToHhMm(next))
+          },
+          modifier = Modifier.height(44.dp),
+          contentPadding = PaddingValues(horizontal = 10.dp),
+        ) {
+          Text("+15m")
+        }
+        IconButton(onClick = onClearValue, modifier = Modifier.size(36.dp)) {
+          Icon(imageVector = Icons.Filled.Close, contentDescription = "Effacer la durée")
+        }
+      }
     }
 
-    if (currentMinutes != null) {
-      OutlinedButton(
-        onClick = {
-          val next = (currentMinutes - 15).coerceAtLeast(0)
-          onSetRawValue(ValueFormatters.minutesToHhMm(next))
-        },
-        modifier = Modifier.height(44.dp),
-        contentPadding = PaddingValues(horizontal = 10.dp),
-      ) {
-        Text("-15m")
-      }
-      OutlinedButton(
-        onClick = {
-          val next = (currentMinutes + 15).coerceAtMost(1440)
-          onSetRawValue(ValueFormatters.minutesToHhMm(next))
-        },
-        modifier = Modifier.height(44.dp),
-        contentPadding = PaddingValues(horizontal = 10.dp),
-      ) {
-        Text("+15m")
-      }
-      IconButton(onClick = onClearValue, modifier = Modifier.size(36.dp)) {
-        Icon(imageVector = Icons.Filled.Close, contentDescription = "Effacer la durée")
-      }
-    }
+    ObjectiveQuickFillChipsRow(
+      hints = quickFillHints,
+      currentRawValue = rawValue,
+      onSelectRawValue = onSetRawValue,
+    )
   }
 }
 
@@ -1985,64 +2071,73 @@ private fun DurationInputRow(
 private fun NumberInputRow(
   criterion: Criterion,
   rawValue: String,
+  quickFillHints: ObjectiveQuickFillHints,
   onSetRawValue: (String) -> Unit,
   onClearValue: () -> Unit,
 ) {
-  Row(
-    modifier = Modifier.fillMaxWidth(),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    OutlinedTextField(
-      value = rawValue,
-      onValueChange = { input ->
-        if (input.isEmpty() || input.matches(Regex("^\\d*[.,]?\\d*$"))) {
-          onSetRawValue(input)
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      OutlinedTextField(
+        value = rawValue,
+        onValueChange = { input ->
+          if (input.isEmpty() || input.matches(Regex("^\\d*[.,]?\\d*$"))) {
+            onSetRawValue(input)
+          }
+        },
+        label = {
+          Text(
+            if (criterion.unit.isNotBlank()) "Valeur (${criterion.unit})" else "Valeur numérique"
+          )
+        },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        singleLine = true,
+        modifier = Modifier.weight(1f),
+      )
+
+      OutlinedButton(
+        onClick = {
+          val current = rawValue.replace(',', '.').toDoubleOrNull() ?: 0.0
+          val next = (current - 1.0).coerceAtLeast(0.0)
+          onSetRawValue(
+            if (next == next.toLong().toDouble()) next.toLong().toString() else next.toString()
+          )
+        },
+        modifier = Modifier.height(44.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+      ) {
+        Text("-1")
+      }
+
+      OutlinedButton(
+        onClick = {
+          val current = rawValue.replace(',', '.').toDoubleOrNull() ?: 0.0
+          val next = current + 1.0
+          onSetRawValue(
+            if (next == next.toLong().toDouble()) next.toLong().toString() else next.toString()
+          )
+        },
+        modifier = Modifier.height(44.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+      ) {
+        Text("+1")
+      }
+
+      if (rawValue.isNotEmpty()) {
+        IconButton(onClick = onClearValue, modifier = Modifier.size(36.dp)) {
+          Icon(imageVector = Icons.Filled.Close, contentDescription = "Effacer")
         }
-      },
-      label = {
-        Text(
-          if (criterion.unit.isNotBlank()) "Valeur (${criterion.unit})" else "Valeur numérique"
-        )
-      },
-      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-      singleLine = true,
-      modifier = Modifier.weight(1f),
-    )
-
-    OutlinedButton(
-      onClick = {
-        val current = rawValue.replace(',', '.').toDoubleOrNull() ?: 0.0
-        val next = (current - 1.0).coerceAtLeast(0.0)
-        onSetRawValue(
-          if (next == next.toLong().toDouble()) next.toLong().toString() else next.toString()
-        )
-      },
-      modifier = Modifier.height(44.dp),
-      contentPadding = PaddingValues(horizontal = 12.dp),
-    ) {
-      Text("-1")
-    }
-
-    OutlinedButton(
-      onClick = {
-        val current = rawValue.replace(',', '.').toDoubleOrNull() ?: 0.0
-        val next = current + 1.0
-        onSetRawValue(
-          if (next == next.toLong().toDouble()) next.toLong().toString() else next.toString()
-        )
-      },
-      modifier = Modifier.height(44.dp),
-      contentPadding = PaddingValues(horizontal = 12.dp),
-    ) {
-      Text("+1")
-    }
-
-    if (rawValue.isNotEmpty()) {
-      IconButton(onClick = onClearValue, modifier = Modifier.size(36.dp)) {
-        Icon(imageVector = Icons.Filled.Close, contentDescription = "Effacer")
       }
     }
+
+    ObjectiveQuickFillChipsRow(
+      hints = quickFillHints,
+      currentRawValue = rawValue,
+      onSelectRawValue = onSetRawValue,
+    )
   }
 }
 
@@ -2050,6 +2145,7 @@ private fun NumberInputRow(
 private fun TextInputBlock(
   criterion: Criterion,
   rawValue: String,
+  quickFillHints: ObjectiveQuickFillHints,
   suggestions: List<String>,
   onSetRawValue: (String) -> Unit,
   onClearValue: () -> Unit,
@@ -2070,15 +2166,69 @@ private fun TextInputBlock(
       },
       modifier = Modifier.fillMaxWidth(),
     )
-    if (suggestions.isNotEmpty()) {
-      LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(suggestions) { suggestion ->
-          SuggestionChip(
-            onClick = { onSetRawValue(suggestion) },
-            label = { Text(suggestion) },
-          )
-        }
+    val hintValues =
+      setOfNotNull(quickFillHints.yesterday?.rawValue, quickFillHints.habitual?.rawValue)
+    val remainingSuggestions =
+      suggestions.filter { sug ->
+        sug !in hintValues && !sug.equals(rawValue.trim(), ignoreCase = true)
       }
+    ObjectiveQuickFillChipsRow(
+      hints = quickFillHints,
+      currentRawValue = rawValue,
+      onSelectRawValue = onSetRawValue,
+      extraChips = remainingSuggestions.map { it to it },
+    )
+  }
+}
+
+@Composable
+private fun ObjectiveQuickFillChipsRow(
+  hints: ObjectiveQuickFillHints,
+  currentRawValue: String?,
+  onSelectRawValue: (String) -> Unit,
+  fallbackChipLabel: Pair<String, String>? = null,
+  extraChips: List<Pair<String, String>> = emptyList(),
+) {
+  val trimmedCurrent = currentRawValue?.trim().orEmpty()
+  val showYesterday =
+    hints.yesterday != null && !hints.yesterday.rawValue.equals(trimmedCurrent, ignoreCase = true)
+  val showHabitual =
+    hints.habitual != null && !hints.habitual.rawValue.equals(trimmedCurrent, ignoreCase = true)
+  val hasAny = showYesterday || showHabitual || fallbackChipLabel != null || extraChips.isNotEmpty()
+  if (!hasAny) return
+
+  LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    if (showYesterday) {
+      val chip = hints.yesterday
+      item(key = "qf_yesterday") {
+        SuggestionChip(
+          onClick = { onSelectRawValue(chip.rawValue) },
+          label = { Text(chip.label) },
+        )
+      }
+    }
+    if (showHabitual) {
+      val chip = hints.habitual
+      item(key = "qf_habitual") {
+        SuggestionChip(
+          onClick = { onSelectRawValue(chip.rawValue) },
+          label = { Text(chip.label) },
+        )
+      }
+    }
+    if (fallbackChipLabel != null) {
+      item(key = "qf_fallback") {
+        SuggestionChip(
+          onClick = { onSelectRawValue(fallbackChipLabel.second) },
+          label = { Text(fallbackChipLabel.first) },
+        )
+      }
+    }
+    items(extraChips, key = { "qf_extra_${it.first}" }) { (label, raw) ->
+      SuggestionChip(
+        onClick = { onSelectRawValue(raw) },
+        label = { Text(label) },
+      )
     }
   }
 }

@@ -19,6 +19,7 @@ import com.journal.bienetre.data.JournalDatabaseHelper
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.SmartReminderEstimate
 import com.journal.bienetre.model.Sprint2RegularityLogic
+import com.journal.bienetre.widget.JournalMoodWidgetProvider
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -194,6 +195,7 @@ object DailyReminderManager {
       Intent(appCtx, MainActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         putExtra(EXTRA_OPEN_TODAY_FROM_REMINDER, true)
+        putExtra(JournalMoodWidgetProvider.EXTRA_OPEN_EXPRESS_MODE, true)
       }
     val openPendingIntent =
       PendingIntent.getActivity(
@@ -320,6 +322,7 @@ class DailyReminderReceiver : BroadcastReceiver() {
       Intent.ACTION_TIME_CHANGED,
       Intent.ACTION_TIMEZONE_CHANGED -> {
         DailyReminderManager.syncSchedule(context)
+        JournalMoodWidgetProvider.refreshAllWidgets(context)
       }
     }
   }

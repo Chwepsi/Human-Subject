@@ -1,3 +1,8 @@
 <resources>
     <string name="app_name">Journal Bien-Être</string>
+    <string name="widget_label">Bilan du jour (10 s)</string>
+    <string name="widget_description">Notez votre satisfaction en 1 tap et lancez le mode express</string>
+    <string name="shortcut_fill_today_short">Remplir aujourd\'hui</string>
+    <string name="shortcut_fill_today_long">Remplir ma journée (10 s)</string>
+    <string name="qs_tile_label">Journal</string>
 </resources>

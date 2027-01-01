@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_surface">#181C19</color>
+    <color name="widget_border">#384B42</color>
+    <color name="widget_on_surface">#E3E7E3</color>
+    <color name="widget_pill_bg">#262D28</color>
+    <color name="widget_streak_bg">#16513E</color>
+    <color name="widget_streak_fg">#CDEEE0</color>
+</resources>

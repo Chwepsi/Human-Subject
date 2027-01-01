@@ -30,6 +30,7 @@ import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.DailyFormFlowLogic
 import com.journal.bienetre.model.EntryDraft
 import com.journal.bienetre.model.EntryMetadata
+import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.ExperimentStatus
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.PassiveMergePlan
@@ -37,9 +38,11 @@ import com.journal.bienetre.model.PassiveValueSuggestion
 import com.journal.bienetre.model.SaveClosureSnapshot
 import com.journal.bienetre.model.SmartReminderEstimate
 import com.journal.bienetre.model.Sprint2RegularityLogic
+import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.notifications.DailyReminderManager
+import com.journal.bienetre.widget.JournalMoodWidgetProvider
 import java.io.File
 import java.time.LocalDate
 import java.time.ZonedDateTime
@@ -105,6 +108,7 @@ data class JournalUiState(
   val reminderManualMinutes: Int? = null,
   val smartReminderEstimate: SmartReminderEstimate = SmartReminderEstimate(),
   val notificationPermissionGranted: Boolean = true,
+  val activeEntryMode: EntryMode = EntryMode.FULL,
 ) {
   val selectedDateIso: String
     get() = selectedDate.toString()
@@ -237,6 +241,14 @@ data class JournalUiState(
       } else {
         null
       }
+
+  val quickNoteTags: List<String>
+    get() =
+      Sprint3ZeroFrictionLogic.extractQuickNoteTags(
+        entries = entriesByDate.values,
+        surpriseReport = regressionReport?.surpriseReport,
+        criteria = criteria,
+      )
 }
 
 class JournalViewModel(application: Application) : AndroidViewModel(application) {
@@ -722,7 +734,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     }
   }
 
-  fun saveCurrentEntry(): Boolean {
+  fun saveCurrentEntry(entryModeOverride: EntryMode? = null): Boolean {
     val state = _uiState.value
     if (!state.canSaveCurrentEntry) {
       flagMissingRequiredFields()
@@ -732,6 +744,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     draftSaveJob?.cancel()
     draftSaveJob = null
 
+    val resolvedMode = entryModeOverride ?: state.activeEntryMode
     val criteriaById = state.criteria.associateBy { it.id }
     val trackedIds =
       state.criteria.filter { it.trackingMode != TrackingMode.NONE }.map { it.id }.toSet()
@@ -768,6 +781,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         orderCounterbalanced = state.isEffectiveOrderRandomized,
         passiveSensorCount =
           maxOf(sessionPassiveSensorCount, prevMeta?.passiveSensorCount ?: 0),
+        entryMode = resolvedMode,
       )
 
     val entry =
@@ -832,6 +846,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
             insightText = insightText,
           ),
         isShortCatchUpMode = false,
+        activeEntryMode = EntryMode.FULL,
       )
     }
 
@@ -842,6 +857,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
       } else {
         DailyReminderManager.syncSchedule(getApplication(), allEntries)
       }
+      JournalMoodWidgetProvider.refreshAllWidgets(getApplication())
     }
     return true
   }
@@ -875,6 +891,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     reloadAll(keepDraft = false)
     if (!repository.isDemoMode) {
       DailyReminderManager.syncSchedule(getApplication(), _uiState.value.entriesByDate.values.toList())
+      JournalMoodWidgetProvider.refreshAllWidgets(getApplication())
     }
     return backup
   }
@@ -887,6 +904,9 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     val state = _uiState.value
     repository.saveDailyEntry(entry, state.delimiter, state.includeMetadataInCsv)
     reloadAll(keepDraft = state.selectedDateIso != entry.date)
+    if (!repository.isDemoMode) {
+      JournalMoodWidgetProvider.refreshAllWidgets(getApplication())
+    }
   }
 
   fun setTrackingMode(criterionId: String, mode: TrackingMode) {
@@ -1191,8 +1211,71 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     DailyReminderManager.showReminderNotificationIfUnfilled(getApplication(), forcePreview = true)
 
   fun handleOpenedFromReminder() {
+    prepareExpressLaunch(launchMode = EntryMode.EXPRESS)
+  }
+
+  fun prepareExpressLaunch(
+    prefilledSatisfactionScore: Int? = null,
+    launchMode: EntryMode = EntryMode.EXPRESS,
+  ): Boolean {
     DailyReminderManager.dismissNotification(getApplication())
-    selectDate(LocalDate.now())
+    if (repository.isDemoMode && launchMode == EntryMode.WIDGET) {
+      exitDemoMode()
+    }
+    val today = LocalDate.now()
+    if (_uiState.value.selectedDate != today) {
+      selectDate(today)
+    }
+
+    val validScore = prefilledSatisfactionScore?.takeIf { it in 1..5 }
+    if (validScore != null) {
+      if (_uiState.value.existingEntry != null && !_uiState.value.isEditingExisting) {
+        startEditingExisting()
+      }
+      recordFormInteraction()
+      _uiState.update { current ->
+        val (frozenIds, counterbalanced) = freezeOrderIfStarting(current)
+        val nextValues = current.draftValues + ("satisfaction" to validScore.toString())
+        applyDraftStateAndSyncMap(
+          current = current,
+          nextValues = nextValues,
+          nextComment = current.draftComment,
+          frozenOrderIds = frozenIds,
+          orderCounterbalanced = counterbalanced,
+        ).copy(activeEntryMode = launchMode)
+      }
+      persistDraftSnapshot(_uiState.value)
+    } else {
+      _uiState.update { it.copy(activeEntryMode = launchMode) }
+    }
+
+    val after = _uiState.value
+    return after.requiredCriteria.isNotEmpty() && after.isFormVisible
+  }
+
+  fun appendQuickNoteAfterExpressSave(addition: String, isTag: Boolean = false) {
+    val clean = addition.trim()
+    if (clean.isEmpty()) return
+    val state = _uiState.value
+    val existing = state.existingEntry ?: return
+    val nextComment =
+      if (isTag) {
+        Sprint3ZeroFrictionLogic.appendQuickTagToNote(existing.comment, clean)
+      } else {
+        val base = existing.comment.trimEnd()
+        when {
+          base.isEmpty() -> clean
+          base.endsWith(".") || base.endsWith("!") || base.endsWith("?") -> "$base $clean"
+          else -> "$base. $clean"
+        }
+      }
+    if (nextComment == existing.comment) return
+    val updated = existing.copy(comment = nextComment, updatedAt = System.currentTimeMillis())
+    repository.saveDailyEntry(updated, state.delimiter, state.includeMetadataInCsv)
+    reloadAll(keepDraft = false)
+    if (!repository.isDemoMode) {
+      JournalMoodWidgetProvider.refreshAllWidgets(getApplication())
+    }
   }
 
   private fun maybeAutoSyncPassiveForCurrentDate() {
@@ -1451,7 +1534,12 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
   fun importCsvContent(csvContent: String): Int {
     val state = _uiState.value
     val count = repository.importCsv(csvContent, state.delimiter, state.includeMetadataInCsv)
-    if (count > 0) reloadAll(keepDraft = false)
+    if (count > 0) {
+      reloadAll(keepDraft = false)
+      if (!repository.isDemoMode) {
+        JournalMoodWidgetProvider.refreshAllWidgets(getApplication())
+      }
+    }
     return count
   }
 
@@ -1504,6 +1592,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     reloadAll(keepDraft = false)
     if (!repository.isDemoMode) {
       DailyReminderManager.syncSchedule(getApplication(), emptyList())
+      JournalMoodWidgetProvider.refreshAllWidgets(getApplication())
     }
     return backup
   }
@@ -1521,6 +1610,9 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
       includeMetadata = state.includeMetadataInCsv,
     )
     reloadAll(keepDraft = false)
+    if (!repository.isDemoMode) {
+      JournalMoodWidgetProvider.refreshAllWidgets(getApplication())
+    }
   }
 
   fun prepareShareFile(): File =

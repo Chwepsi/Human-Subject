@@ -5,6 +5,7 @@ import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.EntryMetadata
+import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.model.ValueFormatters
 import java.text.Normalizer
@@ -69,6 +70,7 @@ object CsvExporter {
       "meta_modifications",
       "meta_ordre_contrebalance",
       "meta_capteurs_passifs",
+      "meta_mode_saisie",
     )
 
   fun generateCsv(
@@ -110,6 +112,7 @@ object CsvExporter {
             add(m.editCount.toString())
             add(if (m.orderCounterbalanced) "1" else "0")
             add(m.passiveSensorCount.toString())
+            add(m.entryMode.wireValue)
           } else {
             repeat(metaColumns.size) { add("") }
           }
@@ -145,6 +148,7 @@ object CsvExporter {
     val metaEditIdx = header.indexOf("meta_modifications")
     val metaOrderIdx = header.indexOf("meta_ordre_contrebalance")
     val metaPassiveIdx = header.indexOf("meta_capteurs_passifs")
+    val metaModeIdx = header.indexOf("meta_mode_saisie")
     val criteriaById = existingCriteria.associateBy { it.id }
 
     val entries = mutableListOf<DailyEntry>()
@@ -183,8 +187,11 @@ object CsvExporter {
         if (metaOrderIdx >= 0) row.getOrNull(metaOrderIdx)?.trim() == "1" else false
       val parsedPassive =
         if (metaPassiveIdx >= 0) row.getOrNull(metaPassiveIdx)?.trim()?.toIntOrNull() else null
+      val parsedEntryMode =
+        if (metaModeIdx >= 0) row.getOrNull(metaModeIdx)?.trim()?.takeIf { it.isNotEmpty() }?.let { EntryMode.fromWire(it) }
+        else null
 
-      val hasMeta = parsedDelay != null || parsedMins != null || parsedDurMs != null
+      val hasMeta = parsedDelay != null || parsedMins != null || parsedDurMs != null || parsedEntryMode != null
       val metadata =
         if (hasMeta) {
           EntryMetadata(
@@ -196,6 +203,7 @@ object CsvExporter {
             submitMinutesOfDay = parsedMins ?: -1,
             orderCounterbalanced = parsedOrder,
             passiveSensorCount = parsedPassive ?: 0,
+            entryMode = parsedEntryMode ?: EntryMode.FULL,
           )
         } else {
           EntryMetadata()

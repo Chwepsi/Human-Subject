@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="fill_today_express"
+        android:shortcutLongLabel="@string/shortcut_fill_today_long"
+        android:shortcutShortLabel="@string/shortcut_fill_today_short">
+        <intent
+            android:action="com.journal.bienetre.action.OPEN_EXPRESS_TODAY"
+            android:targetClass="com.journal.bienetre.MainActivity"
+            android:targetPackage="com.journal.bienetre" />
+    </shortcut>
+</shortcuts>

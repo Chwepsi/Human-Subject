@@ -130,6 +130,17 @@ data class Criterion(
   val causalRole: CausalRole = CausalRole.LEVER,
 )
 
+enum class EntryMode(val wireValue: String, val labelFr: String) {
+  FULL("full", "Complet"),
+  EXPRESS("express", "Express"),
+  WIDGET("widget", "Widget");
+
+  companion object {
+    fun fromWire(raw: String?): EntryMode =
+      entries.firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) } ?: FULL
+  }
+}
+
 data class EntryMetadata(
   val submittedAtEpochMs: Long = 0L,
   val activeDurationMs: Long = 0L,
@@ -139,6 +150,7 @@ data class EntryMetadata(
   val submitMinutesOfDay: Int = -1,
   val orderCounterbalanced: Boolean = false,
   val passiveSensorCount: Int = 0,
+  val entryMode: EntryMode = EntryMode.FULL,
 )
 
 enum class ExperimentStatus(val labelFr: String) {

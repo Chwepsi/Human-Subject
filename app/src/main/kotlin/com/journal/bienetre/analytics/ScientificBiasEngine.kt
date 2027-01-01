@@ -3,6 +3,7 @@ package com.journal.bienetre.analytics
 import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DailyEntry
+import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.model.ValueFormatters
 import java.time.LocalDate
@@ -68,6 +69,7 @@ object ScientificBiasEngine {
     var counterbalancedCount = 0
     var straightlinedCount = 0
     var batchPairsCount = 0
+    var expressWidgetCount = 0
     val completionSecsList = mutableListOf<Double>()
     val secsPerItemList = mutableListOf<Double>()
     val submitMinutesList = mutableListOf<Pair<LocalDate, Double>>()
@@ -78,6 +80,10 @@ object ScientificBiasEngine {
       val hasMeta = m.submittedAtEpochMs > 0L
 
       var wRecall = 1.0
+      val isFastMode = m.entryMode == EntryMode.EXPRESS || m.entryMode == EntryMode.WIDGET
+      if (isFastMode) {
+        expressWidgetCount++
+      }
       if (hasMeta) {
         trackedMetaCount++
         if (m.retrospectiveDelayHours <= 12.0) onTimeCount++
@@ -127,15 +133,20 @@ object ScientificBiasEngine {
         val meanS = scaleScores.average()
         val stdS = sqrt(scaleScores.sumOf { (it - meanS).pow(2) } / scaleScores.size)
         val isFlat = stdS == 0.0 && scaleScores.size >= 5
-        val isNearFlatFast = stdS < 0.25 && secPerItem < 0.45
+        val nearFlatFastLimit = if (isFastMode) 0.30 else 0.45
+        val pureSpeedLimit = if (isFastMode) 0.22 else 0.35
+        val isNearFlatFast = stdS < nearFlatFastLimit && secPerItem < nearFlatFastLimit
         if (isFlat || isNearFlatFast) {
           straightlinedCount++
           wAttention = if (secPerItem < 0.50) 0.45 else 0.65
-        } else if (secPerItem < 0.35) {
+        } else if (secPerItem < pureSpeedLimit) {
           wAttention = 0.65
         }
-      } else if (secPerItem < 0.30) {
-        wAttention = 0.65
+      } else {
+        val smallSetSpeedLimit = if (isFastMode) 0.20 else 0.30
+        if (secPerItem < smallSetSpeedLimit) {
+          wAttention = 0.65
+        }
       }
 
       entryQualityWeights[entry.date] = (wRecall * wAttention).coerceIn(0.25, 1.0)
@@ -208,6 +219,8 @@ object ScientificBiasEngine {
           straightPct >= 5 || (trackedMetaCount >= 5 && medianPerItem in 0.01..0.75) -> BiasSeverity.MODERATE
           else -> BiasSeverity.LOW
         }
+      val expressModeSuffix =
+        if (expressWidgetCount > 0) " (dont $expressWidgetCount en mode express/widget)" else ""
       detectedBiases.add(
         DetectedBias(
           id = "speeding_straightlining",
@@ -219,9 +232,9 @@ object ScientificBiasEngine {
             else "$straightlinedCount saisie(s) uniforme(s)",
           evidenceText =
             if (severity == BiasSeverity.LOW)
-              "Vos réponses sont bien différenciées d'un critère à l'autre ($straightlinedCount journée(s) uniforme(s) sur ${sorted.size})."
+              "Vos réponses sont bien différenciées d'un critère à l'autre ($straightlinedCount journée(s) uniforme(s) sur ${sorted.size}$expressModeSuffix)."
             else
-              "$straightlinedCount journée(s) présentent des notes identiques sur tous les critères ou une saisie précipitée (< 0,75 s/critère).",
+              "$straightlinedCount journée(s) présentent des notes identiques sur tous les critères ou une saisie précipitée (< 0,75 s/critère)$expressModeSuffix.",
           correctionAppliedText =
             "Poids d'attention abaissé (×0,45 à ×0,65) sur les entrées mécaniques pour limiter l'atténuation des pentes.",
         )
