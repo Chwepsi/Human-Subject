@@ -41,7 +41,8 @@ class JournalDatabaseHelper(
         is_custom INTEGER NOT NULL DEFAULT 0,
         value_type TEXT NOT NULL DEFAULT 'SCALE_5',
         unit TEXT NOT NULL DEFAULT '',
-        causal_role TEXT NOT NULL DEFAULT 'LEVER'
+        causal_role TEXT NOT NULL DEFAULT 'LEVER',
+        question_prompt TEXT NOT NULL DEFAULT ''
       )
       """.trimIndent()
     )
@@ -217,6 +218,36 @@ class JournalDatabaseHelper(
     if (oldVersion < 6) {
       db.execSQL("ALTER TABLE daily_entries ADD COLUMN entry_mode TEXT NOT NULL DEFAULT 'full'")
     }
+    if (oldVersion < 7) {
+      db.execSQL("ALTER TABLE criteria ADD COLUMN question_prompt TEXT NOT NULL DEFAULT ''")
+      val usedCriterionIds = mutableSetOf<String>()
+      db.rawQuery("SELECT DISTINCT criterion_id FROM daily_values", null).use { cursor ->
+        while (cursor.moveToNext()) {
+          usedCriterionIds.add(cursor.getString(0))
+        }
+      }
+      for (criterion in DefaultCriteriaCatalog.all) {
+        insertCriterion(db, criterion, conflictIgnore = true)
+        val cv =
+          ContentValues().apply {
+            put("label", criterion.label)
+            put("low_label", criterion.lowLabel)
+            put("high_label", criterion.highLabel)
+            put("question_prompt", criterion.questionPrompt)
+            // Never change value_type/unit if the user already has historical data on this criterion
+            if (criterion.id !in usedCriterionIds) {
+              put("value_type", criterion.valueType.name)
+              put("unit", criterion.unit)
+            }
+          }
+        db.update("criteria", cv, "id = ? AND is_custom = 0", arrayOf(criterion.id))
+      }
+    }
+    if (oldVersion < 8) {
+      for (criterion in DefaultCriteriaCatalog.all) {
+        insertCriterion(db, criterion, conflictIgnore = true)
+      }
+    }
   }
 
   private fun insertCriterion(
@@ -237,6 +268,7 @@ class JournalDatabaseHelper(
         put("value_type", criterion.valueType.name)
         put("unit", criterion.unit)
         put("causal_role", criterion.causalRole.name)
+        put("question_prompt", criterion.questionPrompt)
       }
     if (conflictIgnore) {
       db.insertWithOnConflict("criteria", null, values, SQLiteDatabase.CONFLICT_IGNORE)
@@ -250,7 +282,7 @@ class JournalDatabaseHelper(
     val list = mutableListOf<Criterion>()
     db.rawQuery(
       """
-      SELECT id, label, category, low_label, high_label, tracking_mode, sort_order, is_custom, value_type, unit, causal_role
+      SELECT id, label, category, low_label, high_label, tracking_mode, sort_order, is_custom, value_type, unit, causal_role, question_prompt
       FROM criteria
       ORDER BY sort_order ASC, label ASC
       """.trimIndent(),
@@ -285,6 +317,7 @@ class JournalDatabaseHelper(
             valueType = valueType,
             unit = cursor.getString(9) ?: "",
             causalRole = causalRole,
+            questionPrompt = cursor.getString(11) ?: "",
           )
         )
       }
@@ -296,6 +329,21 @@ class JournalDatabaseHelper(
     val db = writableDatabase
     val values = ContentValues().apply { put("tracking_mode", mode.name) }
     db.update("criteria", values, "id = ?", arrayOf(criterionId))
+  }
+
+  fun updateTrackingModesBatch(modesById: Map<String, TrackingMode>) {
+    if (modesById.isEmpty()) return
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+      for ((criterionId, mode) in modesById) {
+        val values = ContentValues().apply { put("tracking_mode", mode.name) }
+        db.update("criteria", values, "id = ?", arrayOf(criterionId))
+      }
+      db.setTransactionSuccessful()
+    } finally {
+      db.endTransaction()
+    }
   }
 
   fun updateCausalRole(criterionId: String, role: CausalRole) {
@@ -328,6 +376,7 @@ class JournalDatabaseHelper(
     valueType: CriterionValueType = CriterionValueType.SCALE_5,
     unit: String = "",
     causalRole: CausalRole = CausalRole.inferDefault("", label, category, valueType),
+    questionPrompt: String = "",
   ): Criterion {
     val db = writableDatabase
     val existing = getAllCriteria()
@@ -347,6 +396,7 @@ class JournalDatabaseHelper(
         valueType = valueType,
         unit = unit.trim(),
         causalRole = causalRole,
+        questionPrompt = questionPrompt.trim(),
       )
     insertCriterion(db, criterion, conflictIgnore = false)
     return criterion
@@ -773,6 +823,6 @@ class JournalDatabaseHelper(
   companion object {
     const val REAL_DB_NAME = "journal_bien_etre.db"
     const val DEMO_DB_NAME = "journal_bien_etre_demo.db"
-    private const val DB_VERSION = 6
+    private const val DB_VERSION = 8
   }
 }

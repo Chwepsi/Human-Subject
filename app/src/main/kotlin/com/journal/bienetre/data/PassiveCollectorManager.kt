@@ -13,6 +13,8 @@ import android.health.connect.ReadRecordsRequestUsingFilters
 import android.health.connect.ReadRecordsResponse
 import android.health.connect.TimeInstantRangeFilter
 import android.health.connect.datatypes.ExerciseSessionRecord
+import android.health.connect.datatypes.HydrationRecord
+import android.health.connect.datatypes.NutritionRecord
 import android.health.connect.datatypes.Record
 import android.health.connect.datatypes.RestingHeartRateRecord
 import android.health.connect.datatypes.SleepSessionRecord
@@ -23,6 +25,8 @@ import android.os.Process
 import android.provider.Settings
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
+import com.journal.bienetre.model.ForegroundScreenInterval
+import com.journal.bienetre.model.PassiveEveningReconciliationLogic
 import com.journal.bienetre.model.ValueFormatters
 import java.net.HttpURLConnection
 import java.net.URL
@@ -139,14 +143,18 @@ object PassiveCollectorManager {
     )
   }
 
-  suspend fun collectForDate(context: Context, date: LocalDate): PassiveCollectedResult =
+  suspend fun collectForDate(
+    context: Context,
+    date: LocalDate,
+    journalSubmittedAtMs: Long? = null,
+  ): PassiveCollectedResult =
     withContext(Dispatchers.IO) {
       val values = mutableMapOf<String, String>()
       val sources = mutableMapOf<String, String>()
       var activeSensors = 0
       val notes = mutableListOf<String>()
 
-      // 1. Health Connect (Android 14+) — highest accuracy for sleep/exercise/steps/HR
+      // 1. Health Connect (Android 14+) — highest accuracy for sleep/exercise/steps/HR/hydration/nutrition
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
         val grantedPerms =
           healthConnectPermissionStrings().filter { perm ->
@@ -167,9 +175,9 @@ object PassiveCollectorManager {
         }
       }
 
-      // 2. UsageStatsManager (Android 11+) — screen time + fallback bedtime/wake lock proxy
+      // 2. UsageStatsManager (Android 11+) — screen time + evening screen (excluding journal) + sleep proxy
       if (isUsageAccessGranted(context)) {
-        val usageData = collectUsageStatsForDate(context, date)
+        val usageData = collectUsageStatsForDate(context, date, journalSubmittedAtMs)
         if (usageData.isNotEmpty()) {
           activeSensors++
           var added = 0
@@ -219,7 +227,11 @@ object PassiveCollectorManager {
       )
     }
 
-  private fun collectUsageStatsForDate(context: Context, date: LocalDate): Map<String, String> {
+  private fun collectUsageStatsForDate(
+    context: Context,
+    date: LocalDate,
+    journalSubmittedAtMs: Long? = null,
+  ): Map<String, String> {
     val result = mutableMapOf<String, String>()
     val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return result
     val zone = ZoneId.systemDefault()
@@ -263,51 +275,137 @@ object PassiveCollectorManager {
       }
     }
 
-    // Detect longest night screen-off gap between date-1 20:30 and date 12:00
-    val nightStartMs = date.minusDays(1).atTime(20, 30).atZone(zone).toInstant().toEpochMilli()
+    // 2. Detect longest night screen-off gap (date-1 20:30 -> date 12:00) for bedtime/wake proxy
+    val prevNightStartMs = date.minusDays(1).atTime(20, 30).atZone(zone).toInstant().toEpochMilli()
     val morningEndMs = minOf(nowMs, date.atTime(12, 0).atZone(zone).toInstant().toEpochMilli())
-    if (morningEndMs - nightStartMs >= 3L * 3_600_000L) {
-      val nightEvents = usm.queryEvents(nightStartMs, morningEndMs)
-      val event = UsageEvents.Event()
-      val activeWindows = mutableListOf<Long>()
-      while (nightEvents.hasNextEvent()) {
-        nightEvents.getNextEvent(event)
-        if (
-          event.eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE ||
-            event.eventType == UsageEvents.Event.SCREEN_INTERACTIVE
-        ) {
-          activeWindows.add(event.timeStamp)
-        }
-      }
-      // Re-scan pairs specifically for gap between NON_INTERACTIVE -> next INTERACTIVE
-      val nightEvents2 = usm.queryEvents(nightStartMs, morningEndMs)
-      var lastOffMs: Long? = null
-      var bestGapMs = 0L
-      var bestSleepStart = 0L
-      var bestWakeEnd = 0L
-      while (nightEvents2.hasNextEvent()) {
-        nightEvents2.getNextEvent(event)
-        if (event.eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE) {
-          lastOffMs = event.timeStamp
-        } else if (event.eventType == UsageEvents.Event.SCREEN_INTERACTIVE && lastOffMs != null) {
-          val gap = event.timeStamp - lastOffMs
-          if (gap > bestGapMs) {
-            bestGapMs = gap
-            bestSleepStart = lastOffMs
-            bestWakeEnd = event.timeStamp
-          }
-          lastOffMs = null
-        }
-      }
-      if (bestGapMs >= 3L * 3_600_000L) {
-        val bedZoned = Instant.ofEpochMilli(bestSleepStart).atZone(zone)
-        val wakeZoned = Instant.ofEpochMilli(bestWakeEnd).atZone(zone)
+    if (morningEndMs - prevNightStartMs >= 3L * 3_600_000L) {
+      val gap = findLongestScreenOffGap(usm, prevNightStartMs, morningEndMs)
+      if (gap != null) {
+        val bedZoned = Instant.ofEpochMilli(gap.first).atZone(zone)
+        val wakeZoned = Instant.ofEpochMilli(gap.second).atZone(zone)
         result["heure_coucher"] = ValueFormatters.minutesToHhMm(bedZoned.hour * 60 + bedZoned.minute)
         result["heure_lever"] = ValueFormatters.minutesToHhMm(wakeZoned.hour * 60 + wakeZoned.minute)
       }
     }
 
+    // 3. Detect evening screen usage (`ecrans_soir`) for the evening of `date` (date 19:00 -> date+1 12:00)
+    // Only finalized once the night after `date` has elapsed (`date+1 04:00`) so we don't emit a
+    // premature "Non" at 21:00 before the person actually goes to bed.
+    val eveningStartMs = date.atTime(19, 0).atZone(zone).toInstant().toEpochMilli()
+    val nextDay4AmMs = date.plusDays(1).atTime(4, 0).atZone(zone).toInstant().toEpochMilli()
+    if (nowMs >= nextDay4AmMs) {
+      val nextMorningEndMs = minOf(nowMs, date.plusDays(1).atTime(12, 0).atZone(zone).toInstant().toEpochMilli())
+      val eveningGap = findLongestScreenOffGap(usm, eveningStartMs, nextMorningEndMs)
+      val bedtimeMs = eveningGap?.first
+      val intervalsEndMs = bedtimeMs ?: nextDay4AmMs
+      val fgIntervals = extractForegroundIntervals(usm, eveningStartMs, intervalsEndMs)
+      val assessment =
+        PassiveEveningReconciliationLogic.evaluateEveningScreenUsage(
+          entryDate = date,
+          intervals = fgIntervals,
+          journalPackageName = context.packageName,
+          bedtimeEpochMs = bedtimeMs,
+          journalSubmittedAtMs = journalSubmittedAtMs,
+          zone = zone,
+        )
+      if (assessment != null) {
+        result["ecrans_soir"] = if (assessment.detectedEveningScreen) "1" else "0"
+      }
+    }
+
     return result
+  }
+
+  private fun findLongestScreenOffGap(
+    usm: UsageStatsManager,
+    windowStartMs: Long,
+    windowEndMs: Long,
+  ): Pair<Long, Long>? {
+    if (windowEndMs - windowStartMs < 3L * 3_600_000L) return null
+    val events = usm.queryEvents(windowStartMs, windowEndMs)
+    val event = UsageEvents.Event()
+    var lastOffMs: Long? = null
+    var bestGapMs = 0L
+    var bestStart = 0L
+    var bestEnd = 0L
+    while (events.hasNextEvent()) {
+      events.getNextEvent(event)
+      if (event.eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE) {
+        lastOffMs = event.timeStamp
+      } else if (event.eventType == UsageEvents.Event.SCREEN_INTERACTIVE && lastOffMs != null) {
+        val gap = event.timeStamp - lastOffMs
+        if (gap > bestGapMs) {
+          bestGapMs = gap
+          bestStart = lastOffMs
+          bestEnd = event.timeStamp
+        }
+        lastOffMs = null
+      }
+    }
+    return if (bestGapMs >= 3L * 3_600_000L) bestStart to bestEnd else null
+  }
+
+  private fun extractForegroundIntervals(
+    usm: UsageStatsManager,
+    windowStartMs: Long,
+    windowEndMs: Long,
+  ): List<ForegroundScreenInterval> {
+    if (windowEndMs <= windowStartMs) return emptyList()
+    val events = usm.queryEvents(windowStartMs, windowEndMs)
+    val event = UsageEvents.Event()
+    val intervals = mutableListOf<ForegroundScreenInterval>()
+    var activePkg: String? = null
+    var activeStartMs: Long? = null
+    var screenInteractive = true
+
+    while (events.hasNextEvent()) {
+      events.getNextEvent(event)
+      val ts = event.timeStamp.coerceIn(windowStartMs, windowEndMs)
+      when (event.eventType) {
+        UsageEvents.Event.ACTIVITY_RESUMED -> {
+          val prevPkg = activePkg
+          val prevStart = activeStartMs
+          if (screenInteractive && prevPkg != null && prevStart != null && ts > prevStart) {
+            intervals.add(ForegroundScreenInterval(prevStart, ts, prevPkg))
+          }
+          activePkg = event.packageName
+          activeStartMs = if (screenInteractive) ts else null
+        }
+        UsageEvents.Event.ACTIVITY_PAUSED -> {
+          val prevPkg = activePkg
+          val prevStart = activeStartMs
+          if (screenInteractive && prevPkg != null && prevStart != null && ts > prevStart) {
+            intervals.add(ForegroundScreenInterval(prevStart, ts, prevPkg))
+          }
+          if (event.packageName == activePkg) {
+            activePkg = null
+            activeStartMs = null
+          }
+        }
+        UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
+          val prevPkg = activePkg
+          val prevStart = activeStartMs
+          if (screenInteractive && prevPkg != null && prevStart != null && ts > prevStart) {
+            intervals.add(ForegroundScreenInterval(prevStart, ts, prevPkg))
+          }
+          screenInteractive = false
+          activeStartMs = null
+        }
+        UsageEvents.Event.SCREEN_INTERACTIVE -> {
+          screenInteractive = true
+          if (activePkg != null) {
+            activeStartMs = ts
+          }
+        }
+      }
+    }
+
+    val lastPkg = activePkg
+    val lastStart = activeStartMs
+    if (screenInteractive && lastPkg != null && lastStart != null && windowEndMs > lastStart) {
+      intervals.add(ForegroundScreenInterval(lastStart, windowEndMs, lastPkg))
+    }
+    return intervals
   }
 
   private fun fetchOpenMeteoForDate(city: WeatherCityPreset, date: LocalDate): Map<String, String> {
@@ -374,6 +472,8 @@ private object HealthConnectApi34 {
       HealthPermissions.READ_STEPS,
       HealthPermissions.READ_EXERCISE,
       HealthPermissions.READ_RESTING_HEART_RATE,
+      HealthPermissions.READ_HYDRATION,
+      HealthPermissions.READ_NUTRITION,
     )
 
   suspend fun collectForDate(
@@ -452,6 +552,35 @@ private object HealthConnectApi34 {
         val avgBpm = hrRecords.map { it.beatsPerMinute }.average().roundToInt()
         if (avgBpm in 30..160) {
           result["fc_repos"] = avgBpm.toString()
+        }
+      }
+    }
+
+    // 5. Hydration (liters) from connected hydration/nutrition apps
+    if (HealthPermissions.READ_HYDRATION in grantedPermissions) {
+      val hydrationRecords = readRecordsSafe(manager, HydrationRecord::class.java, dayStart, dayEnd)
+      if (hydrationRecords.isNotEmpty()) {
+        val totalLiters = hydrationRecords.sumOf { it.volume.inLiters }
+        if (totalLiters in 0.05..15.0) {
+          val rounded = (totalLiters * 10.0).roundToInt() / 10.0
+          result["hydratation"] =
+            if (rounded == rounded.toLong().toDouble()) rounded.toLong().toString()
+            else rounded.toString()
+        }
+      }
+    }
+
+    // 6. Nutrition energy (kcal) from connected nutrition apps
+    if (HealthPermissions.READ_NUTRITION in grantedPermissions) {
+      val nutritionRecords = readRecordsSafe(manager, NutritionRecord::class.java, dayStart, dayEnd)
+      if (nutritionRecords.isNotEmpty()) {
+        val totalKcal =
+          nutritionRecords.sumOf { record ->
+            (record.energy?.inCalories ?: 0.0) / 1000.0
+          }
+        val roundedKcal = totalKcal.roundToInt()
+        if (roundedKcal in 100..10_000) {
+          result["apports_kcal"] = roundedKcal.toString()
         }
       }
     }

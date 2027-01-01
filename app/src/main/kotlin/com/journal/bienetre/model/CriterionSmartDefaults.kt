@@ -119,7 +119,7 @@ object CriterionSmartDefaults {
       }
 
       val existingRaw = currentDraft[id]?.trim().orEmpty()
-      if (existingRaw.isEmpty()) {
+      if (existingRaw.isEmpty() || ValueFormatters.isUnknownMarker(existingRaw)) {
         autoFilledValues[id] = suggestedRaw
         autoFilledBadges[id] = source
       } else {
@@ -160,9 +160,11 @@ object CriterionSmartDefaults {
       CriterionValueType.DURATION ->
         when {
           normId == "duree_sommeil" || normLabel.contains("sommeil") -> 7 * 60 + 30
-          normId == "duree_sport" || normLabel.contains("sport") -> 45
+          normId == "duree_sport" || normLabel.contains("sport") || normLabel.contains("physique") -> 45
           normId == "temps_ecran" || normLabel.contains("ecran") -> 2 * 60 + 30
           normId == "ensoleillement" || normLabel.contains("soleil") -> 4 * 60
+          normId == "plein_air" || normLabel.contains("dehors") || normLabel.contains("nature") -> 30
+          normId == "loisirs" || normLabel.contains("loisir") -> 60
           else -> 60
         }
       else -> 0

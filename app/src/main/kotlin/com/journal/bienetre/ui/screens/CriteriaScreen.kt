@@ -74,20 +74,25 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.journal.bienetre.model.CatalogTier
 import com.journal.bienetre.model.CausalRole
 import com.journal.bienetre.model.CriteriaReorderLogic
 import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DefaultCriteriaCatalog
+import com.journal.bienetre.model.SurveyLoadStatus
+import com.journal.bienetre.model.SurveyRedundancyWarning
+import com.journal.bienetre.model.SurveyScienceCatalog
+import com.journal.bienetre.model.SurveyStarterProfile
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.ui.JournalUiState
 import com.journal.bienetre.ui.components.performSelectionHaptic
 
-private const val FILTER_ALL = "Tous"
+private const val FILTER_RECOMMENDED = "Recommandés"
 private const val FILTER_TRACKED = "Suivis"
-private const val FILTER_LEVERS = "Leviers"
-private const val FILTER_MEDIATORS = "Médiateurs"
-private const val FILTER_OUTCOMES = "Cibles"
+private const val FILTER_FEELINGS = "Cible & Ressentis"
+private const val FILTER_HABITS = "Habitudes & Faits"
+private const val FILTER_ALL = "Tous"
 
 private val DragHandleIcon: ImageVector by lazy {
   ImageVector.Builder(
@@ -122,7 +127,9 @@ fun CriteriaScreen(
   onSetTrackingMode: (String, TrackingMode) -> Unit,
   onSetCausalRole: (String, CausalRole) -> Unit,
   onReorderCriteria: (List<String>) -> Unit = {},
-  onAddCustomCriterion: (String, String, String, String, TrackingMode, CriterionValueType, String, CausalRole) -> Unit,
+  onApplyStarterProfile: (SurveyStarterProfile) -> Unit = {},
+  onResolveRedundancyWarning: (SurveyRedundancyWarning) -> Unit = {},
+  onAddCustomCriterion: (String, String, String, String, TrackingMode, CriterionValueType, String, CausalRole, String) -> Unit,
   onDeleteCustomCriterion: (String) -> Unit,
   onShowMessage: (String) -> Unit = {},
   onNavigateBack: (() -> Unit)? = null,
@@ -130,30 +137,61 @@ fun CriteriaScreen(
 ) {
   val view = LocalView.current
   val lazyListState = rememberLazyListState()
-  var selectedFilter by remember { mutableStateOf(FILTER_ALL) }
+  var selectedFilter by remember { mutableStateOf(FILTER_RECOMMENDED) }
   var showAddDialog by remember { mutableStateOf(false) }
   var criterionPendingDelete by remember { mutableStateOf<Criterion?>(null) }
   var rolePickerCriterion by remember { mutableStateOf<Criterion?>(null) }
   var detailsCriterion by remember { mutableStateOf<Criterion?>(null) }
 
+  val loadAssessment =
+    remember(uiState.criteria) { SurveyScienceCatalog.assessSurveyLoad(uiState.criteria) }
+  val redundancyWarnings =
+    remember(uiState.criteria) { SurveyScienceCatalog.detectRedundancies(uiState.criteria) }
+
   val filterOptions =
     remember(uiState.criteria) {
       val extraCategories =
         uiState.criteria.map { it.category }.filter { it !in DefaultCriteriaCatalog.categories }.distinct()
-      listOf(FILTER_ALL, FILTER_TRACKED, FILTER_LEVERS, FILTER_MEDIATORS, FILTER_OUTCOMES) +
+      listOf(
+        FILTER_RECOMMENDED,
+        FILTER_TRACKED,
+        FILTER_FEELINGS,
+        FILTER_HABITS,
+      ) +
         DefaultCriteriaCatalog.categories +
-        extraCategories
+        extraCategories +
+        listOf(FILTER_ALL)
     }
 
   val filteredCriteria =
     remember(uiState.criteria, selectedFilter) {
       when (selectedFilter) {
+        FILTER_RECOMMENDED ->
+          uiState.criteria.filter { crit ->
+            crit.trackingMode != TrackingMode.NONE ||
+              crit.isCustom ||
+              SurveyScienceCatalog.specFor(crit).tier != CatalogTier.LEGACY_SUBJECTIVE
+          }
         FILTER_ALL -> uiState.criteria
         FILTER_TRACKED -> uiState.criteria.filter { it.trackingMode != TrackingMode.NONE }
-        FILTER_LEVERS -> uiState.criteria.filter { it.causalRole == CausalRole.LEVER }
-        FILTER_MEDIATORS -> uiState.criteria.filter { it.causalRole == CausalRole.MEDIATOR }
-        FILTER_OUTCOMES -> uiState.criteria.filter { it.causalRole == CausalRole.OUTCOME }
-        else -> uiState.criteria.filter { it.category == selectedFilter }
+        FILTER_FEELINGS ->
+          uiState.criteria.filter {
+            (it.causalRole == CausalRole.OUTCOME || it.causalRole == CausalRole.MEDIATOR) &&
+              (it.trackingMode != TrackingMode.NONE ||
+                SurveyScienceCatalog.specFor(it).tier != CatalogTier.LEGACY_SUBJECTIVE)
+          }
+        FILTER_HABITS ->
+          uiState.criteria.filter {
+            it.causalRole == CausalRole.LEVER &&
+              (it.trackingMode != TrackingMode.NONE ||
+                SurveyScienceCatalog.specFor(it).tier != CatalogTier.LEGACY_SUBJECTIVE)
+          }
+        else ->
+          uiState.criteria.filter {
+            it.category == selectedFilter &&
+              (it.trackingMode != TrackingMode.NONE ||
+                SurveyScienceCatalog.specFor(it).tier != CatalogTier.LEGACY_SUBJECTIVE)
+          }
       }
     }
 
@@ -174,8 +212,8 @@ fun CriteriaScreen(
   if (showAddDialog) {
     AddCustomCriterionDialog(
       onDismiss = { showAddDialog = false },
-      onConfirm = { label, category, low, high, mode, valueType, unit, role ->
-        onAddCustomCriterion(label, category, low, high, mode, valueType, unit, role)
+      onConfirm = { label, category, low, high, mode, valueType, unit, role, questionPrompt ->
+        onAddCustomCriterion(label, category, low, high, mode, valueType, unit, role, questionPrompt)
         showAddDialog = false
       },
     )
@@ -301,13 +339,22 @@ fun CriteriaScreen(
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
       item(key = "header_summary") {
+        val (statusBg, statusFg) =
+          when (loadAssessment.status) {
+            SurveyLoadStatus.OPTIMAL ->
+              MaterialTheme.colorScheme.primary to MaterialTheme.colorScheme.onPrimary
+            SurveyLoadStatus.TOO_SPARSE, SurveyLoadStatus.SUBJECTIVE_HEAVY ->
+              MaterialTheme.colorScheme.tertiary to MaterialTheme.colorScheme.onTertiary
+            SurveyLoadStatus.OVERLOADED ->
+              MaterialTheme.colorScheme.error to MaterialTheme.colorScheme.onError
+          }
         Card(
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
           modifier = Modifier.fillMaxWidth(),
         ) {
           Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -315,28 +362,159 @@ fun CriteriaScreen(
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Text(
+                    text = loadAssessment.headlineFr,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                  )
+                  Surface(
+                    color = statusBg,
+                    shape = RoundedCornerShape(999.dp),
+                  ) {
+                    Text(
+                      text = loadAssessment.status.badgeFr,
+                      style = MaterialTheme.typography.labelSmall,
+                      fontWeight = FontWeight.Bold,
+                      color = statusFg,
+                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                  }
+                }
                 Text(
-                  text = "$trackedCount critères suivis",
-                  style = MaterialTheme.typography.titleMedium,
-                  fontWeight = FontWeight.Bold,
-                  color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-                Text(
-                  text = "$requiredCount nécessaires · $optionalCount facultatifs",
-                  style = MaterialTheme.typography.bodyMedium,
-                  color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-                Text(
-                  text = "Glissez ≡ pour réordonner · Touchez un rôle causal pour l'ajuster.",
+                  text = "$requiredCount nécessaires · $optionalCount facultatifs · ${loadAssessment.factualTrackedCount} fait(s) objectif(s)",
                   style = MaterialTheme.typography.bodySmall,
-                  color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                  fontWeight = FontWeight.Medium,
+                  color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
               }
               Spacer(modifier = Modifier.width(8.dp))
-              FilledTonalButton(onClick = { showAddDialog = true }) {
-                Icon(imageVector = Icons.Filled.Add, contentDescription = null)
+              FilledTonalButton(
+                onClick = { showAddDialog = true },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+              ) {
+                Icon(imageVector = Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(4.dp))
                 Text("Nouveau")
+              }
+            }
+            Text(
+              text = loadAssessment.guidanceFr,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f),
+            )
+          }
+        }
+      }
+
+      item(key = "starter_profiles") {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text(
+            text = "Profils rapides (1 tap, sans doublon)",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(SurveyScienceCatalog.starterProfiles, key = { it.id }) { profile ->
+              val currentReq = uiState.requiredCriteria.map { it.id }.toSet()
+              val currentOpt = uiState.optionalCriteria.map { it.id }.toSet()
+              val isActive =
+                currentReq == profile.requiredIds.toSet() &&
+                  currentOpt == profile.optionalIds.toSet()
+              Card(
+                colors =
+                  CardDefaults.cardColors(
+                    containerColor =
+                      if (isActive) MaterialTheme.colorScheme.secondaryContainer
+                      else MaterialTheme.colorScheme.surface,
+                  ),
+                border =
+                  BorderStroke(
+                    width = if (isActive) 1.5.dp else 1.dp,
+                    color =
+                      if (isActive) MaterialTheme.colorScheme.primary
+                      else MaterialTheme.colorScheme.outlineVariant,
+                  ),
+                modifier =
+                  Modifier.width(205.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                      performSelectionHaptic(view)
+                      onApplyStarterProfile(profile)
+                    },
+              ) {
+                Column(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                  verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                  Text(
+                    text = "${profile.emoji} ${profile.name}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                    text = profile.subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (redundancyWarnings.isNotEmpty()) {
+        item(key = "redundancy_warnings") {
+          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            redundancyWarnings.forEach { warning ->
+              Card(
+                colors =
+                  CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+                  ),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Column(
+                  modifier = Modifier.padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  Text(
+                    text = "⚠️ ${warning.title}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                  )
+                  Text(
+                    text = warning.explanation,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                  )
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                  ) {
+                    FilledTonalButton(
+                      onClick = {
+                        performSelectionHaptic(view)
+                        onResolveRedundancyWarning(warning)
+                      },
+                      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                      Text(warning.recommendedActionLabel, style = MaterialTheme.typography.labelMedium)
+                    }
+                  }
+                }
               }
             }
           }
@@ -527,7 +705,15 @@ private fun CriterionConfigCard(
         }
       }
 
-      // Line 2: FlowRow badges (E2 + E4 explicit causal role menu)
+      // Line 2: Actual survey question & badges
+      val spec = remember(criterion) { SurveyScienceCatalog.specFor(criterion) }
+
+      Text(
+        text = "« ${spec.questionPrompt} »",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurface,
+      )
+
       FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -567,6 +753,32 @@ private fun CriterionConfigCard(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
           )
         }
+        if (spec.supportsPassiveCollection) {
+          Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f),
+            shape = RoundedCornerShape(999.dp),
+          ) {
+            Text(
+              text = "Auto / Capteur",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSecondaryContainer,
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+          }
+        }
+        if (spec.tier == CatalogTier.LEGACY_SUBJECTIVE) {
+          Surface(
+            color = MaterialTheme.colorScheme.errorContainer,
+            shape = RoundedCornerShape(999.dp),
+          ) {
+            Text(
+              text = "Variante /5",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onErrorContainer,
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+          }
+        }
         if (criterion.isCustom) {
           Surface(
             color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -582,28 +794,35 @@ private fun CriterionConfigCard(
         }
       }
 
+      val hintText =
+        when {
+          criterion.valueType == CriterionValueType.SCALE_5 && spec.scaleAnchors.size == 5 ->
+            "1 : ${spec.scaleAnchors[0]} · 3 : ${spec.scaleAnchors[2]} · 5 : ${spec.scaleAnchors[4]}"
+          criterion.valueType == CriterionValueType.SCALE_5 ->
+            "1 : ${criterion.lowLabel}  ↔  5 : ${criterion.highLabel}"
+          criterion.valueType == CriterionValueType.BOOLEAN ->
+            "1 tap : ${spec.booleanLabels.first} / ${spec.booleanLabels.second}"
+          spec.quickPresets.isNotEmpty() ->
+            "1 tap : ${spec.quickPresets.take(5).joinToString(" · ") { it.label }}"
+          criterion.valueType == CriterionValueType.TIME_OF_DAY -> "Heure de la journée (HH:mm)"
+          criterion.valueType == CriterionValueType.DURATION -> "Durée mesurée en heures et minutes"
+          criterion.valueType == CriterionValueType.NUMBER ->
+            if (criterion.unit.isNotBlank()) "Valeur numérique (${criterion.unit})"
+            else "Valeur numérique libre"
+          else -> "Texte / catégorie avec suggestions rapides"
+        }
       Text(
-        text = criterion.category,
+        text = "${criterion.category} · $hintText",
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
-
-      val hintText =
-        when (criterion.valueType) {
-          CriterionValueType.SCALE_5 -> "1 : ${criterion.lowLabel}  ↔  5 : ${criterion.highLabel}"
-          CriterionValueType.BOOLEAN -> "Choix binaire : Non (0) / Oui (1)"
-          CriterionValueType.TIME_OF_DAY -> "Heure de la journée (HH:mm)"
-          CriterionValueType.DURATION -> "Durée mesurée en heures et minutes"
-          CriterionValueType.NUMBER ->
-            if (criterion.unit.isNotBlank()) "Valeur numérique (${criterion.unit})"
-            else "Valeur numérique libre"
-          CriterionValueType.TEXT -> "Texte / catégorie avec suggestions rapides"
-        }
-      Text(
-        text = hintText,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
+      if (spec.shortRationale.isNotBlank()) {
+        Text(
+          text = spec.shortRationale,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+        )
+      }
 
       Row(
         modifier = Modifier.fillMaxWidth().selectableGroup(),
@@ -815,16 +1034,22 @@ private fun CriterionDetailsDialog(
 @Composable
 private fun AddCustomCriterionDialog(
   onDismiss: () -> Unit,
-  onConfirm: (String, String, String, String, TrackingMode, CriterionValueType, String, CausalRole) -> Unit,
+  onConfirm: (String, String, String, String, TrackingMode, CriterionValueType, String, CausalRole, String) -> Unit,
 ) {
   var label by remember { mutableStateOf("") }
+  var questionPrompt by remember { mutableStateOf("") }
   var category by remember { mutableStateOf(DefaultCriteriaCatalog.categories.first()) }
-  var valueType by remember { mutableStateOf(CriterionValueType.SCALE_5) }
+  var manualTypeOverride by remember { mutableStateOf<CriterionValueType?>(null) }
+  var manualUnitEdited by remember { mutableStateOf(false) }
   var unit by remember { mutableStateOf("") }
   var lowLabel by remember { mutableStateOf("Très faible") }
   var highLabel by remember { mutableStateOf("Excellent") }
   var mode by remember { mutableStateOf(TrackingMode.OPTIONAL) }
   var manualRoleOverride by remember { mutableStateOf<CausalRole?>(null) }
+
+  val recommendation = remember(label) { SurveyScienceCatalog.inferRecommendedFormat(label) }
+  val valueType = manualTypeOverride ?: recommendation.valueType
+  val effectiveUnit = if (manualUnitEdited) unit else recommendation.suggestedUnit
   val resolvedRole =
     manualRoleOverride ?: CausalRole.inferDefault("", label, category, valueType)
 
@@ -840,13 +1065,22 @@ private fun AddCustomCriterionDialog(
           value = label,
           onValueChange = { label = it },
           label = { Text("Nom du critère") },
-          placeholder = { Text("Ex : Heure de coucher, Lecture, Pas...") },
+          placeholder = { Text("Ex : Lecture, Alcool, Heure du dîner, Verres d'eau...") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+
+        OutlinedTextField(
+          value = questionPrompt,
+          onValueChange = { questionPrompt = it },
+          label = { Text("Question posée (facultatif)") },
+          placeholder = { Text("Ex : Combien de temps avez-vous lu aujourd'hui ?") },
           singleLine = true,
           modifier = Modifier.fillMaxWidth(),
         )
 
         Text(
-          text = "Format de valeur",
+          text = "Format de réponse (privilégiez un format factuel)",
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -854,35 +1088,43 @@ private fun AddCustomCriterionDialog(
           items(CriterionValueType.entries) { type ->
             FilterChip(
               selected = valueType == type,
-              onClick = { valueType = type },
+              onClick = { manualTypeOverride = type },
               label = { Text(type.labelFr) },
             )
           }
         }
+        Text(
+          text = "💡 ${recommendation.reasonFr}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
+        )
 
         if (valueType == CriterionValueType.SCALE_5) {
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
               value = lowLabel,
               onValueChange = { lowLabel = it },
-              label = { Text("Note 1") },
+              label = { Text("Repère 1") },
               singleLine = true,
               modifier = Modifier.weight(1f),
             )
             OutlinedTextField(
               value = highLabel,
               onValueChange = { highLabel = it },
-              label = { Text("Note 5") },
+              label = { Text("Repère 5") },
               singleLine = true,
               modifier = Modifier.weight(1f),
             )
           }
         } else if (valueType == CriterionValueType.NUMBER) {
           OutlinedTextField(
-            value = unit,
-            onValueChange = { unit = it },
+            value = effectiveUnit,
+            onValueChange = {
+              manualUnitEdited = true
+              unit = it
+            },
             label = { Text("Unité (facultatif)") },
-            placeholder = { Text("Ex : L, cafés, km, kg...") },
+            placeholder = { Text("Ex : L, verres, cafés, km, pages...") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
           )
@@ -960,7 +1202,17 @@ private fun AddCustomCriterionDialog(
               CriterionValueType.NUMBER -> "Élevé"
               CriterionValueType.TEXT -> "Catégorie"
             }
-          onConfirm(label, category, resolvedLow, resolvedHigh, mode, valueType, unit, resolvedRole)
+          onConfirm(
+            label,
+            category,
+            resolvedLow,
+            resolvedHigh,
+            mode,
+            valueType,
+            effectiveUnit,
+            resolvedRole,
+            questionPrompt,
+          )
         },
         enabled = label.isNotBlank(),
       ) {

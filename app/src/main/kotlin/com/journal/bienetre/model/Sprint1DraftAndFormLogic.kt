@@ -294,7 +294,11 @@ object DailyFormFlowLogic {
     updatedDraftValues: Map<String, String>,
   ): String? {
     fun isEmpty(criterion: Criterion): Boolean =
-      !ValueFormatters.isValidValue(criterion.valueType, updatedDraftValues[criterion.id].orEmpty())
+      !ValueFormatters.isSatisfiedForDraft(
+        type = criterion.valueType,
+        raw = updatedDraftValues[criterion.id],
+        allowUnknownSkip = SurveyScienceCatalog.specFor(criterion).allowUnknownSkip,
+      )
 
     val reqIdx = requiredCriteria.indexOfFirst { it.id == currentCriterionId }
     if (reqIdx >= 0) {
@@ -326,7 +330,11 @@ object DailyFormFlowLogic {
     val missingIds =
       requiredCriteria
         .filter { crit ->
-          !ValueFormatters.isValidValue(crit.valueType, draftValues[crit.id].orEmpty())
+          !ValueFormatters.isSatisfiedForDraft(
+            type = crit.valueType,
+            raw = draftValues[crit.id],
+            allowUnknownSkip = SurveyScienceCatalog.specFor(crit).allowUnknownSkip,
+          )
         }
         .map { it.id }
     if (missingIds.isEmpty()) return null

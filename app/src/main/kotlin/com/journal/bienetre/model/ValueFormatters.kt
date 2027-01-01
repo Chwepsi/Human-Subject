@@ -11,12 +11,27 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 object ValueFormatters {
+  /** Draft-only sentinel meaning "user doesn't know today" (stripped on save, never stored as a fake value). */
+  const val UNKNOWN_VALUE_MARKER = "?"
+
   private val hhMmRegex = Regex("^(\\d{1,2}):(\\d{2})$")
   private val hhHRegex = Regex("^(\\d{1,2})h(\\d{2})?$", RegexOption.IGNORE_CASE)
 
+  fun isUnknownMarker(raw: String?): Boolean = raw?.trim() == UNKNOWN_VALUE_MARKER
+
+  fun isSatisfiedForDraft(
+    type: CriterionValueType,
+    raw: String?,
+    allowUnknownSkip: Boolean,
+  ): Boolean {
+    if (raw == null) return false
+    if (allowUnknownSkip && isUnknownMarker(raw)) return true
+    return isValidValue(type, raw)
+  }
+
   fun isValidValue(type: CriterionValueType, raw: String): Boolean {
     val trimmed = raw.trim()
-    if (trimmed.isEmpty()) return false
+    if (trimmed.isEmpty() || trimmed == UNKNOWN_VALUE_MARKER) return false
     return when (type) {
       CriterionValueType.SCALE_5 -> trimmed.toIntOrNull()?.let { it in 1..5 } == true
       CriterionValueType.BOOLEAN -> trimmed == "0" || trimmed == "1"
@@ -38,7 +53,7 @@ object ValueFormatters {
 
   fun normalizeRawValue(type: CriterionValueType, input: String): String? {
     val trimmed = input.trim()
-    if (trimmed.isEmpty()) return null
+    if (trimmed.isEmpty() || trimmed == UNKNOWN_VALUE_MARKER) return null
     return when (type) {
       CriterionValueType.SCALE_5 -> {
         val n = trimmed.toIntOrNull() ?: return null

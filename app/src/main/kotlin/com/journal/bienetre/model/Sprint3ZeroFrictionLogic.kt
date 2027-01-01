@@ -408,7 +408,11 @@ object Sprint3ZeroFrictionLogic {
     val firstUnfilled =
       requiredCriteria.indexOfFirst { crit ->
         crit.id != skipCriterionId &&
-          !ValueFormatters.isValidValue(crit.valueType, draftValues[crit.id].orEmpty())
+          !ValueFormatters.isSatisfiedForDraft(
+            type = crit.valueType,
+            raw = draftValues[crit.id],
+            allowUnknownSkip = SurveyScienceCatalog.specFor(crit).allowUnknownSkip,
+          )
       }
     if (firstUnfilled >= 0) return firstUnfilled
     if (skipCriterionId != null && requiredCriteria.first().id == skipCriterionId && requiredCriteria.size > 1) {

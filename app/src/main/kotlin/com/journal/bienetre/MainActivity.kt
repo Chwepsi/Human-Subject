@@ -643,8 +643,29 @@ fun JournalApp(
                     onSetTrackingMode = viewModel::setTrackingMode,
                     onSetCausalRole = viewModel::setCausalRole,
                     onReorderCriteria = viewModel::reorderCriteria,
-                    onAddCustomCriterion = { label, category, low, high, mode, valueType, unit, role ->
-                      viewModel.addCustomCriterion(label, category, low, high, mode, valueType, unit, role)
+                    onApplyStarterProfile = { profile ->
+                      val previousModes = viewModel.applyStarterProfileWithBackup(profile)
+                      showUndoableMessage("Profil « ${profile.name} » appliqué") {
+                        viewModel.restoreTrackingModes(previousModes)
+                        showMessage("Sélection précédente restaurée")
+                      }
+                    },
+                    onResolveRedundancyWarning = { warning ->
+                      viewModel.resolveRedundancyWarning(warning)
+                      showMessage("Sondage simplifié : ${warning.recommendedActionLabel}")
+                    },
+                    onAddCustomCriterion = { label, category, low, high, mode, valueType, unit, role, prompt ->
+                      viewModel.addCustomCriterion(
+                        label = label,
+                        category = category,
+                        lowLabel = low,
+                        highLabel = high,
+                        trackingMode = mode,
+                        valueType = valueType,
+                        unit = unit,
+                        causalRole = role,
+                        questionPrompt = prompt,
+                      )
                       showMessage("Critère « $label » ajouté")
                     },
                     onDeleteCustomCriterion = { id ->

@@ -39,6 +39,7 @@ import com.journal.bienetre.model.EntryMetadata
 import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.ExperimentStatus
 import com.journal.bienetre.model.NOf1Experiment
+import com.journal.bienetre.model.PassiveEveningReconciliationLogic
 import com.journal.bienetre.model.PassiveMergePlan
 import com.journal.bienetre.model.PassiveValueSuggestion
 import com.journal.bienetre.model.QuestLogic
@@ -46,6 +47,9 @@ import com.journal.bienetre.model.SaveClosureSnapshot
 import com.journal.bienetre.model.SmartReminderEstimate
 import com.journal.bienetre.model.Sprint2RegularityLogic
 import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
+import com.journal.bienetre.model.SurveyRedundancyWarning
+import com.journal.bienetre.model.SurveyScienceCatalog
+import com.journal.bienetre.model.SurveyStarterProfile
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.notifications.DailyReminderManager
@@ -168,8 +172,11 @@ data class JournalUiState(
   val missingRequiredCount: Int
     get() =
       requiredCriteria.count { crit ->
-        val raw = draftValues[crit.id].orEmpty()
-        !ValueFormatters.isValidValue(crit.valueType, raw)
+        !ValueFormatters.isSatisfiedForDraft(
+          type = crit.valueType,
+          raw = draftValues[crit.id],
+          allowUnknownSkip = SurveyScienceCatalog.specFor(crit).allowUnknownSkip,
+        )
       }
 
   val canSaveCurrentEntry: Boolean
@@ -240,6 +247,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         initialLoadComplete.complete(Unit)
       }
       maybeAutoSyncPassiveForCurrentDate()
+      reconcileYesterdayPassiveIfNeeded()
     }
   }
 
@@ -849,6 +857,10 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     scheduleDraftSave()
   }
 
+  fun markCriterionUnknown(criterionId: String) {
+    setRawValue(criterionId, ValueFormatters.UNKNOWN_VALUE_MARKER)
+  }
+
   fun setComment(comment: String) {
     recordFormInteraction()
     _uiState.update { current ->
@@ -931,6 +943,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
 
     val normalizedValues = mutableMapOf<String, String>()
     for ((id, raw) in state.draftValues) {
+      if (ValueFormatters.isUnknownMarker(raw)) continue
       val crit = criteriaById[id] ?: continue
       val isAllowed = id in trackedIds || state.existingEntry?.values?.containsKey(id) == true
       if (!isAllowed) continue
@@ -1148,6 +1161,67 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     }
   }
 
+  fun applyStarterProfileWithBackup(profile: SurveyStarterProfile): Map<String, TrackingMode> {
+    val state = _uiState.value
+    val previousModes = state.criteria.associate { it.id to it.trackingMode }
+    val nextModes = SurveyScienceCatalog.buildTrackingModesForProfile(profile, state.criteria)
+    viewModelScope.launch {
+      withContext(dbDispatcher) {
+        repository.updateTrackingModesBatch(
+          modesById = nextModes,
+          delimiter = state.delimiter,
+          includeMetadata = state.includeMetadataInCsv,
+          syncCsvNow = false,
+        )
+      }
+      reloadAllInternal(keepDraft = true, isInitial = false)
+      scheduleInternalCsvSync()
+    }
+    return previousModes
+  }
+
+  fun restoreTrackingModes(modesById: Map<String, TrackingMode>) {
+    if (modesById.isEmpty()) return
+    val state = _uiState.value
+    viewModelScope.launch {
+      withContext(dbDispatcher) {
+        repository.updateTrackingModesBatch(
+          modesById = modesById,
+          delimiter = state.delimiter,
+          includeMetadata = state.includeMetadataInCsv,
+          syncCsvNow = false,
+        )
+      }
+      reloadAllInternal(keepDraft = true, isInitial = false)
+      scheduleInternalCsvSync()
+    }
+  }
+
+  fun resolveRedundancyWarning(warning: SurveyRedundancyWarning) {
+    val state = _uiState.value
+    val updates =
+      if (warning.id == "subjective_sport") {
+        mapOf(
+          "duree_sport" to warning.recommendedMode,
+          "sport" to TrackingMode.NONE,
+        )
+      } else {
+        mapOf(warning.criterionIdToAdjust to warning.recommendedMode)
+      }
+    viewModelScope.launch {
+      withContext(dbDispatcher) {
+        repository.updateTrackingModesBatch(
+          modesById = updates,
+          delimiter = state.delimiter,
+          includeMetadata = state.includeMetadataInCsv,
+          syncCsvNow = false,
+        )
+      }
+      reloadAllInternal(keepDraft = true, isInitial = false)
+      scheduleInternalCsvSync()
+    }
+  }
+
   fun setCausalRole(criterionId: String, role: CausalRole) {
     viewModelScope.launch {
       withContext(dbDispatcher) {
@@ -1192,6 +1266,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     valueType: CriterionValueType,
     unit: String,
     causalRole: CausalRole = CausalRole.inferDefault("", label, category, valueType),
+    questionPrompt: String = "",
   ) {
     if (label.isBlank()) return
     val state = _uiState.value
@@ -1206,6 +1281,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
           valueType = valueType,
           unit = unit,
           causalRole = causalRole,
+          questionPrompt = questionPrompt,
           delimiter = state.delimiter,
           includeMetadata = state.includeMetadataInCsv,
           syncCsvNow = false,
@@ -1733,6 +1809,83 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     } else {
       maybeAutoSyncPassiveForCurrentDate()
     }
+    reconcileYesterdayPassiveIfNeeded(onReconciled = onAutoSynced)
+  }
+
+  private fun reconcileYesterdayPassiveIfNeeded(onReconciled: (String) -> Unit = {}) {
+    val state = _uiState.value
+    if (!state.autoSyncSensorsEnabled || state.isDemoMode) return
+    val caps = state.passiveCapabilities ?: return
+    val hasActiveSources =
+      caps.usageAccessGranted || caps.healthConnectGrantedCount > 0 || caps.weatherCity != null
+    if (!hasActiveSources) return
+
+    val yesterday = LocalDate.now().minusDays(1)
+    val yesterdayIso = yesterday.toString()
+    val yesterdayEntry = state.entriesByDate[yesterdayIso] ?: return
+    val reconciledSet = prefs.getStringSet(KEY_RECONCILED_PASSIVE_DATES, emptySet()).orEmpty()
+    val nowMs = System.currentTimeMillis()
+    if (
+      !PassiveEveningReconciliationLogic.isEligibleForNextDayReconciliation(
+        entryDate = yesterday,
+        nowEpochMs = nowMs,
+        alreadyReconciledDates = reconciledSet,
+      )
+    ) {
+      return
+    }
+
+    viewModelScope.launch {
+      val submittedAt = yesterdayEntry.metadata.submittedAtEpochMs.takeIf { it > 0L }
+      val collected =
+        PassiveCollectorManager.collectForDate(
+          context = getApplication(),
+          date = yesterday,
+          journalSubmittedAtMs = submittedAt,
+        )
+      val currentState = _uiState.value
+      val liveYesterday = currentState.entriesByDate[yesterdayIso] ?: return@launch
+      val reconciliation =
+        PassiveEveningReconciliationLogic.planNextDayReconciliation(
+          existingEntry = liveYesterday,
+          criteria = currentState.criteria,
+          freshPassiveValues = collected.suggestedValues,
+        )
+
+      val updatedReconciled =
+        (prefs.getStringSet(KEY_RECONCILED_PASSIVE_DATES, emptySet()).orEmpty() + yesterdayIso)
+          .sortedDescending()
+          .take(14)
+          .toSet()
+      prefs.edit().putStringSet(KEY_RECONCILED_PASSIVE_DATES, updatedReconciled).apply()
+
+      if (reconciliation.changedCriterionIds.isNotEmpty()) {
+        val patchedEntry =
+          reconciliation.updatedEntry.copy(
+            updatedAt = System.currentTimeMillis(),
+            metadata =
+              reconciliation.updatedEntry.metadata.copy(
+                passiveSensorCount =
+                  maxOf(reconciliation.updatedEntry.metadata.passiveSensorCount, collected.sensorCountUsed),
+              ),
+          )
+        withContext(dbDispatcher) {
+          repository.saveDailyEntry(
+            entry = patchedEntry,
+            delimiter = currentState.delimiter,
+            includeMetadata = currentState.includeMetadataInCsv,
+            syncCsvNow = false,
+          )
+        }
+        reloadAllInternal(keepDraft = true, isInitial = false)
+        scheduleInternalCsvSync()
+        val criteriaById = currentState.criteria.associateBy { it.id }
+        val names = reconciliation.changedCriterionIds.mapNotNull { criteriaById[it]?.label }
+        if (names.isNotEmpty()) {
+          onReconciled("Hier actualisé automatiquement : ${names.joinToString(", ")}")
+        }
+      }
+    }
   }
 
   fun onHealthPermissionsUpdated(onAutoSynced: (String) -> Unit = {}) {
@@ -1753,7 +1906,12 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     val targetDate = _uiState.value.selectedDate
     viewModelScope.launch {
       _uiState.update { it.copy(isSyncingPassive = true, lastPassiveSyncMessage = null) }
-      val res = PassiveCollectorManager.collectForDate(getApplication(), targetDate)
+      val res =
+        PassiveCollectorManager.collectForDate(
+          context = getApplication(),
+          date = targetDate,
+          journalSubmittedAtMs = _uiState.value.existingEntry?.metadata?.submittedAtEpochMs?.takeIf { it > 0L },
+        )
       if (res.sensorCountUsed > 0) {
         sessionPassiveSensorCount = maxOf(sessionPassiveSensorCount, res.sensorCountUsed)
       }
@@ -2108,5 +2266,6 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     private const val KEY_CSV_INCLUDE_METADATA = "csv_include_metadata"
     private const val KEY_DECLINED_PASSIVE_CRITERIA = "declined_passive_criteria"
     private const val KEY_DISMISSED_QUEST_BADGES = "dismissed_quest_badges"
+    private const val KEY_RECONCILED_PASSIVE_DATES = "reconciled_passive_dates"
   }
 }

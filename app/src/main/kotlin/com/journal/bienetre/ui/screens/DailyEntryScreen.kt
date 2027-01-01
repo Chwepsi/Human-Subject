@@ -112,8 +112,10 @@ import com.journal.bienetre.model.DailyFormFlowLogic
 import com.journal.bienetre.model.DailyQuestState
 import com.journal.bienetre.model.ObjectiveQuickFillHints
 import com.journal.bienetre.model.PassiveValueSuggestion
+import com.journal.bienetre.model.QuickValuePreset
 import com.journal.bienetre.model.SaveClosureSnapshot
 import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
+import com.journal.bienetre.model.SurveyScienceCatalog
 import com.journal.bienetre.model.TimeDurationSmartDefault
 import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.ui.JournalUiState
@@ -1209,14 +1211,18 @@ private fun CriterionInputCard(
   onDismissPassiveConflict: () -> Unit = {},
 ) {
   val view = LocalView.current
+  val spec = remember(criterion) { SurveyScienceCatalog.specFor(criterion) }
+  val isMarkedUnknown = spec.allowUnknownSkip && ValueFormatters.isUnknownMarker(rawValue)
   val isValidFilled =
     rawValue != null && ValueFormatters.isValidValue(criterion.valueType, rawValue)
-  val isMissingFlagged = isRequired && !isValidFilled && showMissingError
+  val isSatisfied = isValidFilled || isMarkedUnknown
+  val isMissingFlagged = isRequired && !isSatisfied && showMissingError
   val borderColor =
     when {
       isMissingFlagged -> MaterialTheme.colorScheme.error
+      isMarkedUnknown -> MaterialTheme.colorScheme.outlineVariant
       !isValidFilled -> MaterialTheme.colorScheme.outlineVariant
-      criterion.valueType == CriterionValueType.SCALE_5 ->
+      criterion.valueType == CriterionValueType.SCALE_5 && spec.useAffectiveEmojis ->
         scoreContainerColor(rawValue.toIntOrNull() ?: 5)
       else -> MaterialTheme.colorScheme.primary
     }
@@ -1246,6 +1252,17 @@ private fun CriterionInputCard(
           text =
             buildAnnotatedString {
               append(criterion.label)
+              if (spec.shortCue.isNotBlank()) {
+                withStyle(
+                  SpanStyle(
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 12.sp,
+                  )
+                ) {
+                  append(" · ${spec.shortCue}")
+                }
+              }
               if (isRequired) {
                 withStyle(SpanStyle(color = dotColor, fontWeight = FontWeight.Bold)) {
                   append(" •")
@@ -1261,7 +1278,7 @@ private fun CriterionInputCard(
 
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
           if (isMissingFlagged) {
             Text(
@@ -1269,6 +1286,21 @@ private fun CriterionInputCard(
               style = MaterialTheme.typography.labelSmall,
               fontWeight = FontWeight.SemiBold,
               color = MaterialTheme.colorScheme.error,
+            )
+          }
+          if (spec.allowUnknownSkip && !isValidFilled && !isMarkedUnknown && isRequired) {
+            Text(
+              text = "Passer",
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Medium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier =
+                Modifier.clip(RoundedCornerShape(8.dp))
+                  .clickable {
+                    performSelectionHaptic(view)
+                    onSetRawValue(ValueFormatters.UNKNOWN_VALUE_MARKER)
+                  }
+                  .padding(horizontal = 6.dp, vertical = 4.dp),
             )
           }
           if (passiveSourceBadge != null) {
@@ -1313,34 +1345,69 @@ private fun CriterionInputCard(
         }
       }
 
-      when (criterion.valueType) {
+      if (isMarkedUnknown) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "Non mesuré aujourd'hui (ignoré sans biais)",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+          )
+          TextButton(
+            onClick = {
+              performSelectionHaptic(view)
+              onClearValue()
+            },
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+          ) {
+            Text("Renseigner", style = MaterialTheme.typography.labelMedium)
+          }
+        }
+      } else when (criterion.valueType) {
         CriterionValueType.SCALE_5 -> {
           val selectedScore = rawValue?.toIntOrNull()
-          Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+          val useEmojis = spec.useAffectiveEmojis
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
               modifier = Modifier.fillMaxWidth().selectableGroup(),
               horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
               for (value in 1..5) {
                 val isSelected = selectedScore == value
+                val anchorText = SurveyScienceCatalog.scaleAnchorFor(criterion, value)
                 val bgColor =
-                  if (isSelected) scoreContainerColor(value)
-                  else themedScoreSoftBackgroundColor(value).copy(alpha = 0.45f)
+                  when {
+                    useEmojis && isSelected -> scoreContainerColor(value)
+                    useEmojis -> themedScoreSoftBackgroundColor(value).copy(alpha = 0.45f)
+                    isSelected -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                  }
                 val textColor =
-                  if (isSelected) scoreOnContainerColor(value)
-                  else MaterialTheme.colorScheme.onSurface
+                  when {
+                    useEmojis && isSelected -> scoreOnContainerColor(value)
+                    !useEmojis && isSelected -> MaterialTheme.colorScheme.onPrimary
+                    else -> MaterialTheme.colorScheme.onSurface
+                  }
+                val borderStroke =
+                  when {
+                    isSelected -> null
+                    useEmojis -> BorderStroke(1.dp, scoreContainerColor(value).copy(alpha = 0.35f))
+                    else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                  }
 
                 Surface(
                   color = bgColor,
                   shape = RoundedCornerShape(10.dp),
-                  border =
-                    if (isSelected) null
-                    else BorderStroke(1.dp, scoreContainerColor(value).copy(alpha = 0.35f)),
+                  border = borderStroke,
                   modifier =
                     Modifier.weight(1f)
-                      .height(56.dp)
+                      .height(if (useEmojis) 56.dp else 46.dp)
                       .semantics {
-                        contentDescription = "${criterion.label} note $value sur 5"
+                        contentDescription = "${criterion.label} note $value sur 5 : $anchorText"
                         role = Role.RadioButton
                         selected = isSelected
                       }
@@ -1364,13 +1431,17 @@ private fun CriterionInputCard(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                   ) {
-                    Text(
-                      text = Sprint3ZeroFrictionLogic.scaleEmoji(value),
-                      fontSize = 18.sp,
-                    )
+                    if (useEmojis) {
+                      Text(
+                        text = Sprint3ZeroFrictionLogic.scaleEmoji(value),
+                        fontSize = 18.sp,
+                      )
+                    }
                     Text(
                       text = value.toString(),
-                      style = MaterialTheme.typography.labelMedium,
+                      style =
+                        if (useEmojis) MaterialTheme.typography.labelMedium
+                        else MaterialTheme.typography.titleSmall,
                       fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                       color = textColor,
                     )
@@ -1378,28 +1449,51 @@ private fun CriterionInputCard(
                 }
               }
             }
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
+            if (selectedScore != null && selectedScore in 1..5) {
+              val chosenAnchor = SurveyScienceCatalog.scaleAnchorFor(criterion, selectedScore)
               Text(
-                text = criterion.lowLabel,
+                text = "$selectedScore / 5 · $chosenAnchor",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
               )
-              Spacer(modifier = Modifier.width(8.dp))
-              Text(
-                text = criterion.highLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.End,
-                modifier = Modifier.weight(1f),
-              )
+            } else {
+              val lowAnchor = SurveyScienceCatalog.scaleAnchorFor(criterion, 1)
+              val midAnchor = SurveyScienceCatalog.scaleAnchorFor(criterion, 3)
+              val highAnchor = SurveyScienceCatalog.scaleAnchorFor(criterion, 5)
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Text(
+                  text = "1 · $lowAnchor",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f),
+                )
+                Text(
+                  text = "3 · $midAnchor",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  textAlign = TextAlign.Center,
+                  modifier = Modifier.weight(0.9f),
+                )
+                Text(
+                  text = "5 · $highAnchor",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  textAlign = TextAlign.End,
+                  modifier = Modifier.weight(1f),
+                )
+              }
             }
           }
         }
@@ -1409,7 +1503,7 @@ private fun CriterionInputCard(
             modifier = Modifier.fillMaxWidth().selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            val options = listOf("0" to "Non", "1" to "Oui")
+            val options = listOf("0" to spec.booleanLabels.first, "1" to spec.booleanLabels.second)
             options.forEach { (code, textLabel) ->
               val isSelected = rawValue == code
               val bgColor =
@@ -1470,6 +1564,7 @@ private fun CriterionInputCard(
             rawValue = rawValue,
             smartDefault = smartDefault ?: TimeDurationSmartDefault(21 * 60, null, false),
             quickFillHints = quickFillHints,
+            presets = spec.quickPresets,
             onSetRawValue = onSetRawValue,
             onClearValue = onClearValue,
           )
@@ -1481,6 +1576,7 @@ private fun CriterionInputCard(
             rawValue = rawValue,
             smartDefault = smartDefault ?: TimeDurationSmartDefault(60, null, false),
             quickFillHints = quickFillHints,
+            presets = spec.quickPresets,
             onSetRawValue = onSetRawValue,
             onClearValue = onClearValue,
           )
@@ -1491,17 +1587,24 @@ private fun CriterionInputCard(
             criterion = criterion,
             rawValue = rawValue.orEmpty(),
             quickFillHints = quickFillHints,
+            presets = spec.quickPresets,
             onSetRawValue = onSetRawValue,
             onClearValue = onClearValue,
           )
         }
 
         CriterionValueType.TEXT -> {
+          val mergedSuggestions =
+            remember(textSuggestions, spec.quickPresets) {
+              (textSuggestions + spec.quickPresets.map { it.rawValue }).distinctBy {
+                it.lowercase(Locale.FRENCH)
+              }
+            }
           TextInputBlock(
             criterion = criterion,
             rawValue = rawValue.orEmpty(),
             quickFillHints = quickFillHints,
-            suggestions = textSuggestions,
+            suggestions = mergedSuggestions,
             onSetRawValue = onSetRawValue,
             onClearValue = onClearValue,
           )
@@ -1991,6 +2094,7 @@ private fun TimeOfDayInputRow(
   rawValue: String?,
   smartDefault: TimeDurationSmartDefault,
   quickFillHints: ObjectiveQuickFillHints,
+  presets: List<QuickValuePreset> = emptyList(),
   onSetRawValue: (String) -> Unit,
   onClearValue: () -> Unit,
 ) {
@@ -2018,6 +2122,23 @@ private fun TimeOfDayInputRow(
   }
 
   Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    if (presets.isNotEmpty()) {
+      LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(presets, key = { "tp_${it.rawValue}" }) { preset ->
+          val presetMins = ValueFormatters.hhMmToMinutes(preset.rawValue)
+          val isSelected = currentMinutes != null && currentMinutes == presetMins
+          FilterChip(
+            selected = isSelected,
+            onClick = {
+              performSelectionHaptic(view)
+              onSetRawValue(preset.rawValue)
+            },
+            label = { Text(preset.label) },
+          )
+        }
+      }
+    }
+
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2031,6 +2152,7 @@ private fun TimeOfDayInputRow(
         Text(
           text =
             if (currentMinutes != null) ValueFormatters.formatForDisplay(criterion, rawValue)
+            else if (presets.isNotEmpty()) "Autre heure..."
             else "Choisir l'heure",
           style = MaterialTheme.typography.titleSmall,
           fontWeight = FontWeight.Bold,
@@ -2071,14 +2193,16 @@ private fun TimeOfDayInputRow(
         currentRawValue = rawValue,
         onSelectRawValue = onSetRawValue,
         fallbackChipLabel =
-          if (quickFillHints.yesterday == null && quickFillHints.habitual == null) {
+          if (presets.isEmpty() && quickFillHints.yesterday == null && quickFillHints.habitual == null) {
             formatClock(smartDefault.defaultMinutes) to ValueFormatters.minutesToHhMm(refMinutes)
           } else null,
         extraChips =
-          listOf(
-            "-15 min" to ValueFormatters.minutesToHhMm(((refMinutes - 15) % 1440 + 1440) % 1440),
-            "+15 min" to ValueFormatters.minutesToHhMm((refMinutes + 15) % 1440),
-          ),
+          if (presets.isEmpty())
+            listOf(
+              "-15 min" to ValueFormatters.minutesToHhMm(((refMinutes - 15) % 1440 + 1440) % 1440),
+              "+15 min" to ValueFormatters.minutesToHhMm((refMinutes + 15) % 1440),
+            )
+          else emptyList(),
       )
     } else {
       ObjectiveQuickFillChipsRow(
@@ -2096,9 +2220,11 @@ private fun DurationInputRow(
   rawValue: String?,
   smartDefault: TimeDurationSmartDefault,
   quickFillHints: ObjectiveQuickFillHints,
+  presets: List<QuickValuePreset> = emptyList(),
   onSetRawValue: (String) -> Unit,
   onClearValue: () -> Unit,
 ) {
+  val view = LocalView.current
   var showDurationDialog by remember { mutableStateOf(false) }
   val currentMinutes = rawValue?.let { ValueFormatters.hhMmToMinutes(it) }
 
@@ -2225,6 +2351,23 @@ private fun DurationInputRow(
   }
 
   Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    if (presets.isNotEmpty()) {
+      LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(presets, key = { "dp_${it.rawValue}" }) { preset ->
+          val presetMins = ValueFormatters.hhMmToMinutes(preset.rawValue)
+          val isSelected = currentMinutes != null && currentMinutes == presetMins
+          FilterChip(
+            selected = isSelected,
+            onClick = {
+              performSelectionHaptic(view)
+              onSetRawValue(preset.rawValue)
+            },
+            label = { Text(preset.label) },
+          )
+        }
+      }
+    }
+
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2238,6 +2381,7 @@ private fun DurationInputRow(
         Text(
           text =
             if (currentMinutes != null) ValueFormatters.formatForDisplay(criterion, rawValue)
+            else if (presets.isNotEmpty()) "Autre durée..."
             else "Choisir une durée",
           style = MaterialTheme.typography.titleSmall,
           fontWeight = FontWeight.Bold,
@@ -2284,10 +2428,30 @@ private fun NumberInputRow(
   criterion: Criterion,
   rawValue: String,
   quickFillHints: ObjectiveQuickFillHints,
+  presets: List<QuickValuePreset> = emptyList(),
   onSetRawValue: (String) -> Unit,
   onClearValue: () -> Unit,
 ) {
+  val view = LocalView.current
+  val normCurrent = ValueFormatters.normalizeRawValue(CriterionValueType.NUMBER, rawValue)
   Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    if (presets.isNotEmpty()) {
+      LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(presets, key = { "np_${it.rawValue}" }) { preset ->
+          val normPreset = ValueFormatters.normalizeRawValue(CriterionValueType.NUMBER, preset.rawValue)
+          val isSelected = normCurrent != null && normCurrent == normPreset
+          FilterChip(
+            selected = isSelected,
+            onClick = {
+              performSelectionHaptic(view)
+              onSetRawValue(preset.rawValue)
+            },
+            label = { Text(preset.label) },
+          )
+        }
+      }
+    }
+
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2662,12 +2826,16 @@ private fun PassiveCollectionDialog(
           Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val granted = capabilities?.usageAccessGranted == true
             Text(
-              text = "1. Temps d'écran & Proxy coucher/lever",
+              text = "1. Temps d'écran, Écrans soir & Coucher/Lever",
               style = MaterialTheme.typography.labelLarge,
               fontWeight = FontWeight.Bold,
             )
             Text(
-              text = if (granted) "Accès UsageStats autorisé ✓" else "Autorisation système nécessaire pour lire le temps d'écran réel.",
+              text =
+                if (granted)
+                  "Accès UsageStats autorisé ✓ · Corrige aussi la veille à J+1 si vous utilisez votre téléphone après saisie (hors journal)."
+                else
+                  "Autorisation système nécessaire pour lire le temps d'écran, détecter les écrans le soir (hors journal) et ajuster à J+1.",
               style = MaterialTheme.typography.bodySmall,
             )
             if (!granted) {
@@ -2692,7 +2860,7 @@ private fun PassiveCollectionDialog(
             val hcCount = capabilities?.healthConnectGrantedCount ?: 0
             val hcTotal = capabilities?.healthConnectTotalPermissions ?: hcPerms.size
             Text(
-              text = "2. Health Connect (Sommeil, Pas, Sport, FC)",
+              text = "2. Health Connect (Sommeil, Pas, Sport, Eau, Kcal)",
               style = MaterialTheme.typography.labelLarge,
               fontWeight = FontWeight.Bold,
             )
@@ -2701,7 +2869,7 @@ private fun PassiveCollectionDialog(
                 when {
                   !supported -> "Disponible nativement à partir d'Android 14."
                   hcCount > 0 -> "$hcCount / $hcTotal autorisation(s) santé accordée(s) ✓"
-                  else -> "Importe sommeil exact, pas quotidiens, séances de sport et FC au repos."
+                  else -> "Importe sommeil, pas, séances de sport, FC repos, eau et apports caloriques (si suivis dans une autre appli)."
                 },
               style = MaterialTheme.typography.bodySmall,
             )

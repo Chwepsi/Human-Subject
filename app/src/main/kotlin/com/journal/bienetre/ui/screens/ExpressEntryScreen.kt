@@ -85,8 +85,10 @@ import com.journal.bienetre.model.CriterionSmartDefaults
 import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.ObjectiveQuickFillHints
+import com.journal.bienetre.model.QuickValuePreset
 import com.journal.bienetre.model.SaveClosureSnapshot
 import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
+import com.journal.bienetre.model.SurveyScienceCatalog
 import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.ui.JournalUiState
 import com.journal.bienetre.ui.components.JournalTimePickerDialog
@@ -237,7 +239,11 @@ fun ExpressEntryScreen(
             delay(140L)
             val allRequiredFilled =
               required.all { crit ->
-                ValueFormatters.isValidValue(crit.valueType, updatedValues[crit.id].orEmpty())
+                ValueFormatters.isSatisfiedForDraft(
+                  type = crit.valueType,
+                  raw = updatedValues[crit.id],
+                  allowUnknownSkip = SurveyScienceCatalog.specFor(crit).allowUnknownSkip,
+                )
               }
             if (allRequiredFilled && safeIndex >= required.lastIndex) {
               val saved = onAutoSave(entryMode)
@@ -250,7 +256,11 @@ fun ExpressEntryScreen(
             } else {
               val firstMissing =
                 required.indexOfFirst { crit ->
-                  !ValueFormatters.isValidValue(crit.valueType, updatedValues[crit.id].orEmpty())
+                  !ValueFormatters.isSatisfiedForDraft(
+                    type = crit.valueType,
+                    raw = updatedValues[crit.id],
+                    allowUnknownSkip = SurveyScienceCatalog.specFor(crit).allowUnknownSkip,
+                  )
                 }
               if (firstMissing >= 0) {
                 currentIndex = firstMissing
@@ -332,6 +342,8 @@ fun ExpressEntryScreen(
               )
             }
 
+          val spec = remember(activeCrit) { SurveyScienceCatalog.specFor(activeCrit) }
+
           Column(
             modifier =
               Modifier.fillMaxSize()
@@ -348,11 +360,13 @@ fun ExpressEntryScreen(
                 text = activeCrit.category,
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
               )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             Text(
               text = activeCrit.label,
@@ -361,36 +375,61 @@ fun ExpressEntryScreen(
               textAlign = TextAlign.Center,
             )
 
-            Spacer(modifier = Modifier.height(28.dp))
+            if (spec.shortCue.isNotBlank()) {
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = spec.shortCue,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+              )
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
 
             when (activeCrit.valueType) {
               CriterionValueType.SCALE_5 -> {
                 val selectedScore = currentRaw?.toIntOrNull()
+                val useEmojis = spec.useAffectiveEmojis
                 Row(
                   modifier = Modifier.fillMaxWidth().selectableGroup(),
                   horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                   for (score in 1..5) {
                     val isSelected = selectedScore == score
+                    val anchorText = SurveyScienceCatalog.scaleAnchorFor(activeCrit, score)
                     val bgColor =
-                      if (isSelected) scoreContainerColor(score)
-                      else themedScoreSoftBackgroundColor(score).copy(alpha = 0.6f)
+                      when {
+                        useEmojis && isSelected -> scoreContainerColor(score)
+                        useEmojis -> themedScoreSoftBackgroundColor(score).copy(alpha = 0.6f)
+                        isSelected -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                      }
                     val fgColor =
-                      if (isSelected) scoreOnContainerColor(score)
-                      else MaterialTheme.colorScheme.onSurface
+                      when {
+                        useEmojis && isSelected -> scoreOnContainerColor(score)
+                        !useEmojis && isSelected -> MaterialTheme.colorScheme.onPrimary
+                        else -> MaterialTheme.colorScheme.onSurface
+                      }
+                    val borderColor =
+                      when {
+                        useEmojis -> scoreContainerColor(score).copy(alpha = if (isSelected) 1f else 0.45f)
+                        isSelected -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.outlineVariant
+                      }
                     Surface(
                       color = bgColor,
                       shape = RoundedCornerShape(14.dp),
                       border =
                         BorderStroke(
                           width = if (isSelected) 2.dp else 1.dp,
-                          color = scoreContainerColor(score).copy(alpha = if (isSelected) 1f else 0.45f),
+                          color = borderColor,
                         ),
                       modifier =
                         Modifier.weight(1f)
-                          .height(64.dp)
+                          .height(if (useEmojis) 64.dp else 56.dp)
                           .semantics {
-                            contentDescription = "${activeCrit.label} note $score sur 5"
+                            contentDescription = "${activeCrit.label} note $score sur 5 : $anchorText"
                           }
                           .clip(RoundedCornerShape(14.dp))
                           .selectable(
@@ -409,13 +448,17 @@ fun ExpressEntryScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                       ) {
-                        Text(
-                          text = Sprint3ZeroFrictionLogic.scaleEmoji(score),
-                          fontSize = 22.sp,
-                        )
+                        if (useEmojis) {
+                          Text(
+                            text = Sprint3ZeroFrictionLogic.scaleEmoji(score),
+                            fontSize = 22.sp,
+                          )
+                        }
                         Text(
                           text = score.toString(),
-                          style = MaterialTheme.typography.labelLarge,
+                          style =
+                            if (useEmojis) MaterialTheme.typography.labelLarge
+                            else MaterialTheme.typography.titleMedium,
                           fontWeight = FontWeight.Bold,
                           color = fgColor,
                         )
@@ -426,23 +469,40 @@ fun ExpressEntryScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                if (selectedScore != null && selectedScore in 1..5) {
                   Text(
-                    text = activeCrit.lowLabel,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
+                    text = "$selectedScore / 5 · ${SurveyScienceCatalog.scaleAnchorFor(activeCrit, selectedScore)}",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    textAlign = TextAlign.Center,
                   )
-                  Text(
-                    text = activeCrit.highLabel,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.End,
-                    modifier = Modifier.weight(1f),
-                  )
+                } else {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                  ) {
+                    Text(
+                      text = "1 · ${SurveyScienceCatalog.scaleAnchorFor(activeCrit, 1)}",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                      text = "3 · ${SurveyScienceCatalog.scaleAnchorFor(activeCrit, 3)}",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      textAlign = TextAlign.Center,
+                      modifier = Modifier.weight(0.9f),
+                    )
+                    Text(
+                      text = "5 · ${SurveyScienceCatalog.scaleAnchorFor(activeCrit, 5)}",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      textAlign = TextAlign.End,
+                      modifier = Modifier.weight(1f),
+                    )
+                  }
                 }
               }
 
@@ -451,7 +511,7 @@ fun ExpressEntryScreen(
                   modifier = Modifier.fillMaxWidth().selectableGroup(),
                   horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                  listOf("0" to "Non", "1" to "Oui").forEach { (code, label) ->
+                  listOf("0" to spec.booleanLabels.first, "1" to spec.booleanLabels.second).forEach { (code, label) ->
                     val isSelected = currentRaw == code
                     val bgColor =
                       when {
@@ -504,14 +564,34 @@ fun ExpressEntryScreen(
               CriterionValueType.TEXT -> {
                 ExpressObjectiveInputBlock(
                   criterion = activeCrit,
-                  rawValue = currentRaw,
+                  rawValue = if (ValueFormatters.isUnknownMarker(currentRaw)) null else currentRaw,
                   quickHints = quickHints,
+                  presets = spec.quickPresets,
                   defaultMinutes = smartDefault.defaultMinutes,
                   onSetAndAdvance = { raw ->
                     onSetRawValue(activeCrit.id, raw)
                     advanceAfterSelection(uiState.draftValues + (activeCrit.id to raw))
                   },
                   onSetRaw = { raw -> onSetRawValue(activeCrit.id, raw) },
+                )
+              }
+            }
+
+            if (spec.allowUnknownSkip) {
+              Spacer(modifier = Modifier.height(14.dp))
+              TextButton(
+                onClick = {
+                  performSelectionHaptic(view)
+                  onSetRawValue(activeCrit.id, ValueFormatters.UNKNOWN_VALUE_MARKER)
+                  advanceAfterSelection(
+                    uiState.draftValues + (activeCrit.id to ValueFormatters.UNKNOWN_VALUE_MARKER)
+                  )
+                }
+              ) {
+                Text(
+                  text = "Je ne sais pas · Passer sans biaiser",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
               }
             }
@@ -522,15 +602,18 @@ fun ExpressEntryScreen(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ExpressObjectiveInputBlock(
   criterion: Criterion,
   rawValue: String?,
   quickHints: ObjectiveQuickFillHints,
+  presets: List<QuickValuePreset>,
   defaultMinutes: Int,
   onSetAndAdvance: (String) -> Unit,
   onSetRaw: (String) -> Unit,
 ) {
+  val view = LocalView.current
   var showTimePicker by remember { mutableStateOf(false) }
   Column(
     modifier = Modifier.fillMaxWidth(),
@@ -550,14 +633,34 @@ private fun ExpressObjectiveInputBlock(
             onDismiss = { showTimePicker = false },
           )
         }
+        if (presets.isNotEmpty()) {
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            presets.forEach { preset ->
+              val pMins = ValueFormatters.hhMmToMinutes(preset.rawValue)
+              FilterChip(
+                selected = currentMinutes != null && currentMinutes == pMins,
+                onClick = {
+                  performSelectionHaptic(view)
+                  onSetAndAdvance(preset.rawValue)
+                },
+                label = { Text(preset.label) },
+              )
+            }
+          }
+        }
         FilledTonalButton(
           onClick = { showTimePicker = true },
-          modifier = Modifier.fillMaxWidth().height(56.dp),
+          modifier = Modifier.fillMaxWidth().height(52.dp),
           shape = RoundedCornerShape(14.dp),
         ) {
           Text(
             text =
               if (currentMinutes != null) ValueFormatters.formatForDisplay(criterion, rawValue)
+              else if (presets.isNotEmpty()) "Autre heure..."
               else "Choisir l'heure",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
@@ -567,20 +670,55 @@ private fun ExpressObjectiveInputBlock(
 
       CriterionValueType.DURATION -> {
         val currentMinutes = rawValue?.let { ValueFormatters.hhMmToMinutes(it) }
-        val presets = listOf(15, 30, 45, 60, 420, 450, 480)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          items(presets) { mins ->
-            val rawPreset = ValueFormatters.minutesToHhMm(mins)
+        val effectivePresets =
+          if (presets.isNotEmpty()) presets
+          else
+            listOf(15, 30, 45, 60, 90, 120).map { mins ->
+              QuickValuePreset(
+                label = ValueFormatters.formatMinutesAsDuration(mins),
+                rawValue = ValueFormatters.minutesToHhMm(mins),
+              )
+            }
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          effectivePresets.forEach { preset ->
+            val pMins = ValueFormatters.hhMmToMinutes(preset.rawValue)
             FilterChip(
-              selected = currentMinutes == mins,
-              onClick = { onSetAndAdvance(rawPreset) },
-              label = { Text(ValueFormatters.formatMinutesAsDuration(mins)) },
+              selected = currentMinutes != null && currentMinutes == pMins,
+              onClick = {
+                performSelectionHaptic(view)
+                onSetAndAdvance(preset.rawValue)
+              },
+              label = { Text(preset.label) },
             )
           }
         }
       }
 
       CriterionValueType.NUMBER -> {
+        if (presets.isNotEmpty()) {
+          val normCurrent = ValueFormatters.normalizeRawValue(CriterionValueType.NUMBER, rawValue.orEmpty())
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            presets.forEach { preset ->
+              val normPreset = ValueFormatters.normalizeRawValue(CriterionValueType.NUMBER, preset.rawValue)
+              FilterChip(
+                selected = normCurrent != null && normCurrent == normPreset,
+                onClick = {
+                  performSelectionHaptic(view)
+                  onSetAndAdvance(preset.rawValue)
+                },
+                label = { Text(preset.label) },
+              )
+            }
+          }
+        }
         OutlinedTextField(
           value = rawValue.orEmpty(),
           onValueChange = { input ->
@@ -598,6 +736,24 @@ private fun ExpressObjectiveInputBlock(
       }
 
       CriterionValueType.TEXT -> {
+        if (presets.isNotEmpty()) {
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            presets.forEach { preset ->
+              FilterChip(
+                selected = rawValue.equals(preset.rawValue, ignoreCase = true),
+                onClick = {
+                  performSelectionHaptic(view)
+                  onSetAndAdvance(preset.rawValue)
+                },
+                label = { Text(preset.label) },
+              )
+            }
+          }
+        }
         OutlinedTextField(
           value = rawValue.orEmpty(),
           onValueChange = onSetRaw,

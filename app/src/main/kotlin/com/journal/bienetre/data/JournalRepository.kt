@@ -85,6 +85,16 @@ class JournalRepository(context: Context) {
     if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
+  fun updateTrackingModesBatch(
+    modesById: Map<String, TrackingMode>,
+    delimiter: CsvDelimiter = CsvDelimiter.COMMA,
+    includeMetadata: Boolean = false,
+    syncCsvNow: Boolean = false,
+  ) {
+    activeDb.updateTrackingModesBatch(modesById)
+    if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
+  }
+
   fun updateCausalRole(criterionId: String, role: CausalRole) {
     activeDb.updateCausalRole(criterionId, role)
   }
@@ -102,6 +112,7 @@ class JournalRepository(context: Context) {
     valueType: CriterionValueType = CriterionValueType.SCALE_5,
     unit: String = "",
     causalRole: CausalRole = CausalRole.inferDefault("", label, category, valueType),
+    questionPrompt: String = "",
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
     syncCsvNow: Boolean = false,
@@ -116,6 +127,7 @@ class JournalRepository(context: Context) {
         valueType = valueType,
         unit = unit,
         causalRole = causalRole,
+        questionPrompt = questionPrompt,
       )
     if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
     return created
