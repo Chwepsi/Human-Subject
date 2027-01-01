@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.journal.bienetre.analytics.CommentLexicalSignal
 import com.journal.bienetre.analytics.ExperimentCandidateSuggestion
+import com.journal.bienetre.analytics.NaturalLanguageInsightEngine
 import com.journal.bienetre.analytics.OptimizationGoal
 import com.journal.bienetre.analytics.SurpriseAndNOf1Engine
 import com.journal.bienetre.analytics.TabularAnalyticsEngine
@@ -16,6 +17,9 @@ import com.journal.bienetre.data.DemoDataGenerator
 import com.journal.bienetre.data.JournalRepository
 import com.journal.bienetre.data.PassiveCapabilitiesStatus
 import com.journal.bienetre.data.PassiveCollectorManager
+import com.journal.bienetre.model.AnalysisMilestoneProgress
+import com.journal.bienetre.model.BenevolentStreakSummary
+import com.journal.bienetre.model.CatchUpBannerState
 import com.journal.bienetre.model.CausalRole
 import com.journal.bienetre.model.CorrelationResult
 import com.journal.bienetre.model.Criterion
@@ -30,12 +34,17 @@ import com.journal.bienetre.model.ExperimentStatus
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.PassiveMergePlan
 import com.journal.bienetre.model.PassiveValueSuggestion
+import com.journal.bienetre.model.SaveClosureSnapshot
+import com.journal.bienetre.model.SmartReminderEstimate
+import com.journal.bienetre.model.Sprint2RegularityLogic
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.model.ValueFormatters
+import com.journal.bienetre.notifications.DailyReminderManager
 import java.io.File
 import java.time.LocalDate
 import java.time.ZonedDateTime
 import java.util.UUID
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -87,6 +96,15 @@ data class JournalUiState(
   val lastPassiveSyncMessage: String? = null,
   val regressionReport: TabularRegressionReport? = null,
   val isAnalyzing: Boolean = false,
+  val streakSummary: BenevolentStreakSummary = BenevolentStreakSummary(),
+  val lastSaveClosure: SaveClosureSnapshot? = null,
+  val isShortCatchUpMode: Boolean = false,
+  val catchUpBannerDismissed: Boolean = false,
+  val autoSyncSensorsEnabled: Boolean = true,
+  val reminderEnabled: Boolean = false,
+  val reminderManualMinutes: Int? = null,
+  val smartReminderEstimate: SmartReminderEstimate = SmartReminderEstimate(),
+  val notificationPermissionGranted: Boolean = true,
 ) {
   val selectedDateIso: String
     get() = selectedDate.toString()
@@ -192,6 +210,33 @@ data class JournalUiState(
       }
       return null
     }
+
+  val effectiveReminderMinutes: Int
+    get() = reminderManualMinutes ?: smartReminderEstimate.minutesOfDay
+
+  val analysisMilestone: AnalysisMilestoneProgress
+    get() {
+      val target = criteria.firstOrNull { it.id == analysisTargetId }
+      val targetSampleCount =
+        if (target == null) entriesByDate.size
+        else
+          entriesByDate.values.count { entry ->
+            val raw = entry.values[target.id] ?: return@count false
+            ValueFormatters.toScalarOrMinutes(target.valueType, raw) != null
+          }
+      return Sprint2RegularityLogic.computeAnalysisMilestone(
+        sampleSize = targetSampleCount,
+        targetLabel = target?.label ?: "vos premiers leviers",
+      )
+    }
+
+  val catchUpGuidance: CatchUpBannerState?
+    get() =
+      if (selectedDate == LocalDate.now() && !catchUpBannerDismissed) {
+        Sprint2RegularityLogic.computeCatchUpGuidance(entriesByDate, LocalDate.now())
+      } else {
+        null
+      }
 }
 
 class JournalViewModel(application: Application) : AndroidViewModel(application) {
@@ -210,12 +255,17 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         autoAdvanceEnabled = prefs.getBoolean(KEY_AUTO_ADVANCE, true),
         isDemoMode = repository.isDemoMode,
         passiveCapabilities = PassiveCollectorManager.getCapabilitiesStatus(application),
+        autoSyncSensorsEnabled = prefs.getBoolean(KEY_AUTO_SYNC_SENSORS, true),
+        reminderEnabled = DailyReminderManager.isReminderEnabled(application),
+        reminderManualMinutes = DailyReminderManager.getManualReminderMinutes(application),
+        notificationPermissionGranted = DailyReminderManager.hasNotificationPermission(application),
       )
     )
   val uiState: StateFlow<JournalUiState> = _uiState.asStateFlow()
 
   private var analysisJob: Job? = null
   private var draftSaveJob: Job? = null
+  private val autoSyncedDatesInSession = mutableSetOf<String>()
 
   // Passive form paradata session tracking
   private var sessionActiveDurationMs: Long = 0L
@@ -226,6 +276,8 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
   init {
     reloadAll(keepDraft = false)
     repository.syncInternalCsv(_uiState.value.delimiter, _uiState.value.includeMetadataInCsv)
+    DailyReminderManager.syncSchedule(application)
+    maybeAutoSyncPassiveForCurrentDate()
   }
 
   override fun onCleared() {
@@ -352,6 +404,8 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     val experiments = repository.getAllExperiments()
     val caps = PassiveCollectorManager.getCapabilitiesStatus(getApplication())
     val demoMode = repository.isDemoMode
+    val streakSummary = Sprint2RegularityLogic.computeBenevolentStreak(entries, LocalDate.now())
+    val smartReminderEstimate = Sprint2RegularityLogic.computeSmartReminderTime(entries.values)
 
     var restoredDraftForSelected: EntryDraft? = null
     if (!keepDraft) {
@@ -382,6 +436,8 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
           passiveCapabilities = caps,
           isDemoMode = demoMode,
           analysisTargetId = validTargetId,
+          streakSummary = streakSummary,
+          smartReminderEstimate = smartReminderEstimate,
         )
       } else if (restoredDraftForSelected != null) {
         current.copy(
@@ -401,6 +457,8 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
           passiveConflictSuggestionsForDraft = emptyMap(),
           pendingUntrackedPassiveProposal = emptyMap(),
           analysisTargetId = validTargetId,
+          streakSummary = streakSummary,
+          smartReminderEstimate = smartReminderEstimate,
         )
       } else {
         current.copy(
@@ -420,6 +478,8 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
           passiveConflictSuggestionsForDraft = emptyMap(),
           pendingUntrackedPassiveProposal = emptyMap(),
           analysisTargetId = validTargetId,
+          streakSummary = streakSummary,
+          smartReminderEstimate = smartReminderEstimate,
         )
       }
     }
@@ -509,6 +569,8 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
           passiveSourceBadgesForDraft = emptyMap(),
           passiveConflictSuggestionsForDraft = emptyMap(),
           pendingUntrackedPassiveProposal = emptyMap(),
+          lastSaveClosure = null,
+          isShortCatchUpMode = false,
         )
       } else {
         current.copy(
@@ -522,9 +584,12 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
           passiveSourceBadgesForDraft = emptyMap(),
           passiveConflictSuggestionsForDraft = emptyMap(),
           pendingUntrackedPassiveProposal = emptyMap(),
+          lastSaveClosure = null,
+          isShortCatchUpMode = false,
         )
       }
     }
+    maybeAutoSyncPassiveForCurrentDate()
   }
 
   fun previousDay() {
@@ -629,6 +694,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         currentFrozenOrderIds = frozenIds,
         currentOrderCounterbalanced = counterbalanced,
         showMissingRequiredErrors = false,
+        lastSaveClosure = null,
       )
     }
   }
@@ -715,7 +781,88 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     repository.saveDailyEntry(entry, state.delimiter, state.includeMetadataInCsv)
     repository.deleteDraft(state.selectedDateIso)
     reloadAll(keepDraft = false)
+
+    val afterState = _uiState.value
+    val outcomeCriterion =
+      afterState.criteria.firstOrNull { it.id == "satisfaction" }
+        ?: afterState.criteria.firstOrNull { it.id == afterState.analysisTargetId }
+        ?: afterState.criteria.firstOrNull { it.valueType.isQuantitative }
+    val todayRaw = outcomeCriterion?.let { entry.values[it.id] }
+    val todayScoreDisplay =
+      if (outcomeCriterion != null && todayRaw != null) {
+        ValueFormatters.formatForDisplay(outcomeCriterion, todayRaw)
+      } else {
+        null
+      }
+    val historicalMeanDisplay =
+      if (outcomeCriterion != null && outcomeCriterion.valueType.isQuantitative) {
+        val histNums =
+          afterState.entriesByDate.values.mapNotNull { e ->
+            e.values[outcomeCriterion.id]?.let { raw ->
+              ValueFormatters.toScalarOrMinutes(outcomeCriterion.valueType, raw)
+            }
+          }
+        if (histNums.isNotEmpty() && outcomeCriterion.valueType != CriterionValueType.TIME_OF_DAY) {
+          ValueFormatters.formatNumericPrediction(outcomeCriterion, histNums.average())
+        } else {
+          null
+        }
+      } else {
+        null
+      }
+    val completionSeconds = ((metadata.activeDurationMs / 1000.0).roundToInt()).coerceAtLeast(1)
+    val insightText =
+      NaturalLanguageInsightEngine.generateClosureInsight(
+        criteria = afterState.criteria,
+        entries = afterState.entriesByDate.values,
+        report = afterState.regressionReport,
+        correlations = afterState.correlations,
+        targetCriterionId = outcomeCriterion?.id ?: "satisfaction",
+      )
+    _uiState.update { current ->
+      current.copy(
+        lastSaveClosure =
+          SaveClosureSnapshot(
+            dateIso = entry.date,
+            completionSeconds = completionSeconds,
+            streakDays = current.streakSummary.currentStreakDays,
+            outcomeLabel = outcomeCriterion?.label ?: "Satisfaction",
+            todayScoreDisplay = todayScoreDisplay,
+            historicalMeanDisplay = historicalMeanDisplay,
+            insightText = insightText,
+          ),
+        isShortCatchUpMode = false,
+      )
+    }
+
+    if (!repository.isDemoMode) {
+      val allEntries = afterState.entriesByDate.values.toList()
+      if (entry.date == LocalDate.now().toString()) {
+        DailyReminderManager.onTodayEntrySaved(getApplication(), allEntries)
+      } else {
+        DailyReminderManager.syncSchedule(getApplication(), allEntries)
+      }
+    }
     return true
+  }
+
+  fun dismissSaveClosure() {
+    _uiState.update { it.copy(lastSaveClosure = null) }
+  }
+
+  fun startGuidedCatchUp(date: LocalDate, shortMode: Boolean) {
+    selectDate(date)
+    _uiState.update {
+      it.copy(isShortCatchUpMode = shortMode && date.isBefore(LocalDate.now()))
+    }
+  }
+
+  fun setShortCatchUpMode(enabled: Boolean) {
+    _uiState.update { it.copy(isShortCatchUpMode = enabled) }
+  }
+
+  fun dismissCatchUpBanner() {
+    _uiState.update { it.copy(catchUpBannerDismissed = true) }
   }
 
   fun deleteEntryWithBackup(dateIso: String): DailyEntry? {
@@ -724,7 +871,11 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     val backup = state.entriesByDate[dateIso] ?: return null
     repository.deleteDraft(dateIso)
     repository.deleteDailyEntry(dateIso, state.delimiter, state.includeMetadataInCsv)
+    _uiState.update { it.copy(lastSaveClosure = null) }
     reloadAll(keepDraft = false)
+    if (!repository.isDemoMode) {
+      DailyReminderManager.syncSchedule(getApplication(), _uiState.value.entriesByDate.values.toList())
+    }
     return backup
   }
 
@@ -1001,6 +1152,69 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     reloadAll(keepDraft = true)
   }
 
+  fun toggleAutoSyncSensors() {
+    val next = !_uiState.value.autoSyncSensorsEnabled
+    prefs.edit().putBoolean(KEY_AUTO_SYNC_SENSORS, next).apply()
+    _uiState.update { it.copy(autoSyncSensorsEnabled = next) }
+    if (next) {
+      maybeAutoSyncPassiveForCurrentDate()
+    }
+  }
+
+  fun refreshReminderCapabilities() {
+    val granted = DailyReminderManager.hasNotificationPermission(getApplication())
+    _uiState.update { it.copy(notificationPermissionGranted = granted) }
+    if (_uiState.value.reminderEnabled) {
+      DailyReminderManager.syncSchedule(getApplication())
+    }
+  }
+
+  fun setReminderEnabled(enabled: Boolean) {
+    DailyReminderManager.setReminderEnabled(getApplication(), enabled)
+    val granted = DailyReminderManager.hasNotificationPermission(getApplication())
+    _uiState.update {
+      it.copy(
+        reminderEnabled = enabled,
+        notificationPermissionGranted = granted,
+      )
+    }
+    DailyReminderManager.syncSchedule(getApplication())
+  }
+
+  fun setReminderManualTime(minutesOfDay: Int?) {
+    DailyReminderManager.setManualReminderMinutes(getApplication(), minutesOfDay)
+    _uiState.update { it.copy(reminderManualMinutes = minutesOfDay?.coerceIn(0, 1439)) }
+    DailyReminderManager.syncSchedule(getApplication())
+  }
+
+  fun triggerPreviewReminderNotification(): Boolean =
+    DailyReminderManager.showReminderNotificationIfUnfilled(getApplication(), forcePreview = true)
+
+  fun handleOpenedFromReminder() {
+    DailyReminderManager.dismissNotification(getApplication())
+    selectDate(LocalDate.now())
+  }
+
+  private fun maybeAutoSyncPassiveForCurrentDate() {
+    val state = _uiState.value
+    if (
+      !state.autoSyncSensorsEnabled ||
+        state.isDemoMode ||
+        state.existingEntry != null ||
+        state.isSyncingPassive
+    ) {
+      return
+    }
+    val caps = state.passiveCapabilities ?: return
+    val hasActiveSources =
+      caps.usageAccessGranted || caps.healthConnectGrantedCount > 0 || caps.weatherCity != null
+    if (!hasActiveSources) return
+    val dateIso = state.selectedDateIso
+    if (dateIso in autoSyncedDatesInSession) return
+    autoSyncedDatesInSession.add(dateIso)
+    syncPassiveSensorsForSelectedDate(silentAuto = true)
+  }
+
   fun refreshPassiveCapabilities() {
     val caps = PassiveCollectorManager.getCapabilitiesStatus(getApplication())
     _uiState.update { it.copy(passiveCapabilities = caps) }
@@ -1009,13 +1223,24 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
   fun onAppResumed(onAutoSynced: (String) -> Unit = {}) {
     val prevCaps = _uiState.value.passiveCapabilities
     val newCaps = PassiveCollectorManager.getCapabilitiesStatus(getApplication())
-    _uiState.update { it.copy(passiveCapabilities = newCaps) }
+    val notifGranted = DailyReminderManager.hasNotificationPermission(getApplication())
+    _uiState.update {
+      it.copy(
+        passiveCapabilities = newCaps,
+        notificationPermissionGranted = notifGranted,
+      )
+    }
+    if (_uiState.value.reminderEnabled) {
+      DailyReminderManager.syncSchedule(getApplication())
+    }
     val gainedPermission =
       prevCaps != null &&
         ((!prevCaps.usageAccessGranted && newCaps.usageAccessGranted) ||
           newCaps.healthConnectGrantedCount > prevCaps.healthConnectGrantedCount)
     if (gainedPermission && _uiState.value.isFormVisible && !_uiState.value.isSyncingPassive) {
-      syncPassiveSensorsForSelectedDate(onAutoSynced)
+      syncPassiveSensorsForSelectedDate(silentAuto = false, onResult = onAutoSynced)
+    } else {
+      maybeAutoSyncPassiveForCurrentDate()
     }
   }
 
@@ -1026,9 +1251,14 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
   fun setWeatherCityPreset(cityId: String?) {
     PassiveCollectorManager.setSelectedWeatherCity(getApplication(), cityId)
     refreshPassiveCapabilities()
+    autoSyncedDatesInSession.remove(_uiState.value.selectedDateIso)
+    maybeAutoSyncPassiveForCurrentDate()
   }
 
-  fun syncPassiveSensorsForSelectedDate(onResult: (String) -> Unit = {}) {
+  fun syncPassiveSensorsForSelectedDate(
+    silentAuto: Boolean = false,
+    onResult: (String) -> Unit = {},
+  ) {
     val targetDate = _uiState.value.selectedDate
     viewModelScope.launch {
       _uiState.update { it.copy(isSyncingPassive = true, lastPassiveSyncMessage = null) }
@@ -1058,9 +1288,15 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         nextDraft.putAll(plan.autoFilledValues)
         val nextBadges = current.passiveSourceBadgesForDraft.toMutableMap()
         nextBadges.putAll(plan.autoFilledBadges)
-        val nextConflicts = current.passiveConflictSuggestionsForDraft.toMutableMap()
-        plan.conflicts.forEach { (id, sug) -> nextConflicts[id] = sug }
-        plan.autoFilledValues.keys.forEach { id -> nextConflicts.remove(id) }
+        val nextConflicts =
+          if (silentAuto) {
+            current.passiveConflictSuggestionsForDraft
+          } else {
+            current.passiveConflictSuggestionsForDraft.toMutableMap().apply {
+              plan.conflicts.forEach { (id, sug) -> this[id] = sug }
+              plan.autoFilledValues.keys.forEach { id -> remove(id) }
+            }
+          }
 
         val updated =
           if (plan.autoFilledValues.isNotEmpty()) {
@@ -1083,7 +1319,8 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
 
         updated.copy(
           passiveCapabilities = caps,
-          pendingUntrackedPassiveProposal = plan.untrackedProposals,
+          pendingUntrackedPassiveProposal =
+            if (silentAuto) current.pendingUntrackedPassiveProposal else plan.untrackedProposals,
           isSyncingPassive = false,
           lastPassiveSyncMessage = buildPassiveSyncSummary(res.diagnosticsMessage, plan),
         )
@@ -1094,7 +1331,9 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
       val finalMessage =
         planResult?.let { buildPassiveSyncSummary(res.diagnosticsMessage, it) }
           ?: res.diagnosticsMessage
-      onResult(finalMessage)
+      if (!silentAuto) {
+        onResult(finalMessage)
+      }
     }
   }
 
@@ -1234,6 +1473,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
       delimiter = state.delimiter,
       includeMetadata = state.includeMetadataInCsv,
     )
+    _uiState.update { it.copy(lastSaveClosure = null, isShortCatchUpMode = false) }
     reloadAll(keepDraft = false)
   }
 
@@ -1246,6 +1486,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
       delimiter = state.delimiter,
       includeMetadata = state.includeMetadataInCsv,
     )
+    _uiState.update { it.copy(lastSaveClosure = null, isShortCatchUpMode = false) }
     reloadAll(keepDraft = false)
   }
 
@@ -1259,7 +1500,11 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         drafts = state.draftsByDate,
       )
     repository.clearAllEntries(state.delimiter, state.includeMetadataInCsv)
+    _uiState.update { it.copy(lastSaveClosure = null, isShortCatchUpMode = false) }
     reloadAll(keepDraft = false)
+    if (!repository.isDemoMode) {
+      DailyReminderManager.syncSchedule(getApplication(), emptyList())
+    }
     return backup
   }
 
@@ -1285,6 +1530,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     private const val PREFS_NAME = "journal_prefs"
     private const val KEY_ANTI_BIAS_ORDER = "anti_bias_order"
     private const val KEY_AUTO_ADVANCE = "auto_advance_on_tap"
+    private const val KEY_AUTO_SYNC_SENSORS = "auto_sync_sensors"
     private const val KEY_CSV_DELIMITER = "csv_delimiter"
     private const val KEY_CSV_INCLUDE_METADATA = "csv_include_metadata"
     private const val KEY_DECLINED_PASSIVE_CRITERIA = "declined_passive_criteria"

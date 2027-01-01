@@ -1,6 +1,10 @@
 package com.journal.bienetre.analytics
 
+import com.journal.bienetre.model.CorrelationResult
+import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
+import com.journal.bienetre.model.DailyEntry
+import com.journal.bienetre.model.Sprint2RegularityLogic
 import com.journal.bienetre.model.ValueFormatters
 import java.util.Locale
 import kotlin.math.abs
@@ -24,7 +28,7 @@ object NaturalLanguageInsightEngine {
           title = "Analyse en attente de données",
           body =
             "Vous disposez actuellement de ${summary.sampleSize} journée(s) renseignée(s) pour « $targetName ». " +
-              "Enregistrez encore $missing journée(s) variée(s) (ou chargez le jeu de démonstration de 90 jours dans l'onglet CSV) " +
+              "Enregistrez encore $missing journée(s) variée(s) (ou chargez le jeu de démonstration de 90 jours dans l'onglet Réglages) " +
               "pour activer le modèle de régression temporelle, le classement d'influence et les archétypes de journée idéale.",
         )
       )
@@ -286,5 +290,75 @@ object NaturalLanguageInsightEngine {
     }
 
     return sections
+  }
+
+  /**
+   * M5: Generates a single concise insight sentence for the post-save closure card, linking the
+   * daily entry directly to what the data reveals so far.
+   */
+  fun generateClosureInsight(
+    criteria: List<Criterion>,
+    entries: Collection<DailyEntry>,
+    report: TabularRegressionReport?,
+    correlations: List<CorrelationResult>,
+    targetCriterionId: String = "satisfaction",
+  ): String {
+    if (report != null && report.reliability != ReliabilityTier.INSUFFICIENT) {
+      report.thresholdInsights.firstOrNull()?.let { thr ->
+        return thr.summaryFr
+      }
+      report.influences.firstOrNull()?.let { inf ->
+        val targetLabel = report.targetCriterion.label
+        return when (inf.shape) {
+          EffectShape.THRESHOLD_CLIFF ->
+            "« ${inf.criterion.label} » montre un effet de seuil autour de ${inf.recommendedDisplayValue} sur « $targetLabel » (${inf.marginalImpactText})."
+          EffectShape.SWEET_SPOT ->
+            "Votre zone optimale pour « ${inf.criterion.label} » se situe vers ${inf.recommendedDisplayValue} pour soutenir « $targetLabel »."
+          EffectShape.POSITIVE_LINEAR ->
+            if (inf.criterion.valueType == CriterionValueType.TEXT && inf.categoryValue != null) {
+              "Le contexte « ${inf.categoryValue} » est associé à un meilleur niveau de « $targetLabel » (${inf.marginalImpactText})."
+            } else {
+              "Les jours où « ${inf.criterion.label} » approche ${inf.recommendedDisplayValue}, « $targetLabel » est en moyenne plus élevé (${inf.marginalImpactText})."
+            }
+          EffectShape.NEGATIVE_LINEAR ->
+            if (inf.criterion.valueType == CriterionValueType.TEXT && inf.categoryValue != null) {
+              "Le contexte « ${inf.categoryValue} » tend à réduire « $targetLabel » (${inf.marginalImpactText})."
+            } else {
+              "Limiter « ${inf.criterion.label} » (repère : ${inf.recommendedDisplayValue}) favorise « $targetLabel » (${inf.marginalImpactText})."
+            }
+        }
+      }
+      report.synergies.firstOrNull()?.let { syn ->
+        return syn.summaryFr
+      }
+      report.naturalLanguageParagraphs.firstOrNull()?.body?.let { body ->
+        val firstSentence = body.substringBefore(". ").trim()
+        if (firstSentence.isNotEmpty()) {
+          return if (firstSentence.endsWith(".")) firstSentence else "$firstSentence."
+        }
+      }
+    }
+
+    val bestCorr =
+      correlations.firstOrNull {
+        it.criterionA.id == targetCriterionId || it.criterionB.id == targetCriterionId
+      } ?: correlations.firstOrNull()
+    if (bestCorr != null) {
+      val (target, other) =
+        if (bestCorr.criterionB.id == targetCriterionId) bestCorr.criterionB to bestCorr.criterionA
+        else bestCorr.criterionA to bestCorr.criterionB
+      val direction = if (bestCorr.coefficient >= 0) "évolue dans le même sens que" else "évolue à l'inverse de"
+      val rStr = String.format(Locale.FRANCE, "%+.2f", bestCorr.coefficient)
+      return "Première tendance sur ${bestCorr.sharedDays} j : « ${other.label} » $direction « ${target.label} » (r = $rStr)."
+    }
+
+    val targetCrit =
+      criteria.firstOrNull { it.id == targetCriterionId }
+        ?: criteria.firstOrNull { it.valueType.isQuantitative }
+    val countForTarget =
+      if (targetCrit != null) entries.count { !it.values[targetCrit.id].isNullOrBlank() }
+      else entries.size
+    val milestone = Sprint2RegularityLogic.computeAnalysisMilestone(countForTarget)
+    return "${milestone.headlineFr}."
   }
 }

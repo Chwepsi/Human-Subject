@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
@@ -28,12 +29,12 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -71,8 +72,7 @@ fun CriteriaScreen(
   onSetCausalRole: (String, CausalRole) -> Unit,
   onAddCustomCriterion: (String, String, String, String, TrackingMode, CriterionValueType, String, CausalRole) -> Unit,
   onDeleteCustomCriterion: (String) -> Unit,
-  onToggleAntiBiasOrder: () -> Unit = {},
-  onToggleAutoAdvance: () -> Unit = {},
+  onNavigateBack: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   var selectedFilter by remember { mutableStateOf(FILTER_ALL) }
@@ -163,146 +163,106 @@ fun CriteriaScreen(
     )
   }
 
-  LazyColumn(
-    modifier = modifier.fillMaxSize(),
-    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp),
-  ) {
-    item {
-      Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-        modifier = Modifier.fillMaxWidth(),
-      ) {
-        Column(
-          modifier = Modifier.fillMaxWidth().padding(16.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+  Column(modifier = modifier.fillMaxSize()) {
+    if (onNavigateBack != null) {
+      Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+        Column {
           Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-              Text(
-                text = "$trackedCount critères suivis",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-              )
-              Text(
-                text = "$requiredCount nécessaires · $optionalCount facultatifs",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-              )
-              Text(
-                text = "Formats : Note /5, Heure, Durée, Oui/Non, Nombre, Texte.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+            IconButton(onClick = onNavigateBack) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "Retour",
               )
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            FilledTonalButton(onClick = { showAddDialog = true }) {
-              Icon(imageVector = Icons.Filled.Add, contentDescription = null)
-              Spacer(modifier = Modifier.width(4.dp))
-              Text("Nouveau")
-            }
+            Text(
+              text = "Critères",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+            )
           }
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
         }
       }
     }
 
-    item {
-      Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
-      ) {
-        Column(
-          modifier = Modifier.fillMaxWidth().padding(14.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp),
+    LazyColumn(
+      modifier = Modifier.weight(1f).fillMaxWidth(),
+      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      item {
+        Card(
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+          modifier = Modifier.fillMaxWidth(),
         ) {
-          Text(
-            text = "Rigueur scientifique & Saisie",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.Bold,
-          )
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Text(
-                text = "Protocole anti-biais (ordre aléatoire)",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-              )
-              Text(
-                text =
-                  "Mélange les questions subjectives chaque jour — plus rigoureux, un peu plus lent. L'ordre reste figé dès que la saisie du jour a commencé.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                  text = "$trackedCount critères suivis",
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.Bold,
+                  color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                Text(
+                  text = "$requiredCount nécessaires · $optionalCount facultatifs",
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                Text(
+                  text = "Formats : Note /5, Heure, Durée, Oui/Non, Nombre, Texte.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                )
+              }
+              Spacer(modifier = Modifier.width(8.dp))
+              FilledTonalButton(onClick = { showAddDialog = true }) {
+                Icon(imageVector = Icons.Filled.Add, contentDescription = null)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Nouveau")
+              }
             }
-            Spacer(modifier = Modifier.width(10.dp))
-            Switch(
-              checked = uiState.antiBiasOrderEnabled,
-              onCheckedChange = { onToggleAntiBiasOrder() },
-            )
           }
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Text(
-                text = "Passage automatique à la question suivante",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-              )
-              Text(
-                text = "Fait défiler vers le prochain critère vide après un tap sur une note ou Oui/Non.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-            Spacer(modifier = Modifier.width(10.dp))
-            Switch(
-              checked = uiState.autoAdvanceEnabled,
-              onCheckedChange = { onToggleAutoAdvance() },
+        }
+      }
+
+      item {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          items(filterOptions) { filter ->
+            FilterChip(
+              selected = selectedFilter == filter,
+              onClick = { selectedFilter = filter },
+              label = { Text(filter) },
             )
           }
         }
       }
-    }
 
-    item {
-      LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(filterOptions) { filter ->
-          FilterChip(
-            selected = selectedFilter == filter,
-            onClick = { selectedFilter = filter },
-            label = { Text(filter) },
-          )
-        }
+      items(filteredCriteria, key = { it.id }) { criterion ->
+        CriterionConfigCard(
+          criterion = criterion,
+          onSelectMode = { mode -> onSetTrackingMode(criterion.id, mode) },
+          onCycleCausalRole = {
+            val roles = CausalRole.entries
+            val next = roles[(criterion.causalRole.ordinal + 1) % roles.size]
+            onSetCausalRole(criterion.id, next)
+          },
+          onDeleteCustom = { criterionPendingDelete = criterion },
+        )
       }
-    }
 
-    items(filteredCriteria, key = { it.id }) { criterion ->
-      CriterionConfigCard(
-        criterion = criterion,
-        onSelectMode = { mode -> onSetTrackingMode(criterion.id, mode) },
-        onCycleCausalRole = {
-          val roles = CausalRole.entries
-          val next = roles[(criterion.causalRole.ordinal + 1) % roles.size]
-          onSetCausalRole(criterion.id, next)
-        },
-        onDeleteCustom = { criterionPendingDelete = criterion },
-      )
+      item { Spacer(modifier = Modifier.height(12.dp)) }
     }
-
-    item { Spacer(modifier = Modifier.height(12.dp)) }
   }
 }
 

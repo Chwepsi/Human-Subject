@@ -76,6 +76,7 @@ import com.journal.bienetre.analytics.TabularRegressionReport
 import com.journal.bienetre.analytics.TemporalSummary
 import com.journal.bienetre.analytics.ThresholdInsight
 import com.journal.bienetre.analytics.TradeOffWarning
+import com.journal.bienetre.model.AnalysisMilestoneProgress
 import com.journal.bienetre.model.CorrelationResult
 import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
@@ -168,6 +169,7 @@ fun AnalysisScreen(
         biasCorrectionsEnabled = uiState.applyBiasCorrections,
         includeMediatorsInModel = uiState.includeMediatorsInModel,
         report = report,
+        milestone = uiState.analysisMilestone,
         isAnalyzing = uiState.isAnalyzing,
         onSelectTarget = onSelectTarget,
         onSelectGoal = onSelectGoal,
@@ -189,6 +191,7 @@ fun AnalysisScreen(
       item {
         InsufficientDataCard(
           report = report,
+          milestone = uiState.analysisMilestone,
           onRequestDemoData = { showDemoConfirm = true },
         )
       }
@@ -488,6 +491,7 @@ private fun AnalysisControlCard(
   biasCorrectionsEnabled: Boolean,
   includeMediatorsInModel: Boolean,
   report: TabularRegressionReport?,
+  milestone: AnalysisMilestoneProgress,
   isAnalyzing: Boolean,
   onSelectTarget: (String) -> Unit,
   onSelectGoal: (OptimizationGoal) -> Unit,
@@ -598,6 +602,19 @@ private fun AnalysisControlCard(
           color = MaterialTheme.colorScheme.primary,
           fontWeight = FontWeight.Bold,
         )
+        if (milestone.nextTier != null) {
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = milestone.headlineFr,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            LinearProgressIndicator(
+              progress = { milestone.progressFraction },
+              modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)),
+            )
+          }
+        }
       }
     }
   }
@@ -857,6 +874,7 @@ private fun DetectedBiasCard(bias: DetectedBias) {
 @Composable
 private fun InsufficientDataCard(
   report: TabularRegressionReport,
+  milestone: AnalysisMilestoneProgress,
   onRequestDemoData: () -> Unit,
 ) {
   Card(
@@ -868,10 +886,22 @@ private fun InsufficientDataCard(
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       Text(
-        text = report.naturalLanguageParagraphs.firstOrNull()?.title ?: "Analyse en attente",
+        text = milestone.headlineFr,
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.Bold,
         color = MaterialTheme.colorScheme.onPrimaryContainer,
+      )
+      LinearProgressIndicator(
+        progress = { milestone.progressFraction },
+        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(999.dp)),
+        color = MaterialTheme.colorScheme.primary,
+        trackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f),
+      )
+      Text(
+        text = "${milestone.subtitleFr} · Paliers : 7 j (Exploratoire) · 20 j (Modérée) · 50 j (Solide)",
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f),
       )
       Text(
         text = report.naturalLanguageParagraphs.firstOrNull()?.body ?: "",

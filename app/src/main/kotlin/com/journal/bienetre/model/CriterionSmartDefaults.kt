@@ -106,6 +106,8 @@ object CriterionSmartDefaults {
 
     for ((id, suggestedRaw) in suggestedValues) {
       val crit = criteriaById[id] ?: continue
+      // Scientific safeguard (M8): never auto-fill subjective 1..5 ratings
+      if (crit.valueType == CriterionValueType.SCALE_5) continue
       val source = sourcesById[id] ?: "Auto"
 
       if (crit.trackingMode == TrackingMode.NONE) {

@@ -8,6 +8,11 @@ import android.speech.RecognizerIntent
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -54,6 +59,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -91,6 +97,8 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.journal.bienetre.data.PassiveCapabilitiesStatus
 import com.journal.bienetre.data.PassiveCollectorManager
+import com.journal.bienetre.model.AnalysisMilestoneProgress
+import com.journal.bienetre.model.CatchUpBannerState
 import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionSmartDefaults
 import com.journal.bienetre.model.CriterionValueType
@@ -98,6 +106,7 @@ import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.DailyFormFlowLogic
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.PassiveValueSuggestion
+import com.journal.bienetre.model.SaveClosureSnapshot
 import com.journal.bienetre.model.TimeDurationSmartDefault
 import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.ui.JournalUiState
@@ -242,6 +251,12 @@ fun DailyEntryScreen(
   onApplyExperimentToDraft: (String) -> Unit,
   onOpenRescueSimulator: () -> Unit,
   onShowMessage: (String) -> Unit,
+  onOpenHistoryTab: () -> Unit = {},
+  onOpenAnalysisTab: () -> Unit = {},
+  onStartGuidedCatchUp: (LocalDate, Boolean) -> Unit = { _, _ -> },
+  onToggleShortCatchUpMode: (Boolean) -> Unit = {},
+  onDismissCatchUpBanner: () -> Unit = {},
+  onDismissSaveClosure: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -349,38 +364,55 @@ fun DailyEntryScreen(
     if (uiState.selectedDate == LocalDate.now()) uiState.regressionReport?.dayRescueSimulation
     else null
   val hasAssistantChips =
-    (uiState.isFormVisible && activeSources.isNotEmpty()) ||
+    (uiState.isFormVisible && uiState.isSyncingPassive) ||
       activeExp != null ||
       (dayRescue != null && dayRescue.topActions.isNotEmpty())
   val showAssistantItem = hasAssistantChips || uiState.pendingUntrackedPassiveProposal.isNotEmpty()
+  val catchUpGuidance = uiState.catchUpGuidance
+  val showGuidedCatchUp = catchUpGuidance != null && !uiState.isEditingExisting
+  val showShortCatchUpBanner =
+    uiState.isFormVisible && uiState.isShortCatchUpMode && uiState.selectedDate.isBefore(LocalDate.now())
+  val showOptionalSection = !showShortCatchUpBanner && uiState.optionalCriteria.isNotEmpty()
+  val showExpandOptionalButton = showShortCatchUpBanner && uiState.optionalCriteria.isNotEmpty()
+  val showFormMilestone = uiState.isFormVisible && uiState.analysisMilestone.sampleSize < 7
 
   val totalRequired = uiState.requiredCriteria.size
   val completedRequired = totalRequired - uiState.missingRequiredCount
 
   val lazyItemKeys =
     remember(
+      showGuidedCatchUp,
+      showShortCatchUpBanner,
       showAssistantItem,
       uiState.isFormVisible,
       uiState.existingEntry,
       uiState.isEffectiveOrderRandomized,
       uiState.requiredCriteria,
       uiState.optionalCriteria,
+      showFormMilestone,
     ) {
       buildList {
+        if (showGuidedCatchUp) add("catchup_banner")
+        if (showShortCatchUpBanner) add("short_mode_banner")
         if (showAssistantItem) add("assistant_chips")
         if (!uiState.isFormVisible && uiState.existingEntry != null) {
+          add("closure_card")
           add("saved_summary")
+          if (uiState.analysisMilestone.nextTier != null) add("milestone_summary_banner")
         } else if (uiState.requiredCriteria.isEmpty() && uiState.optionalCriteria.isEmpty()) {
           add("empty_criteria")
         } else {
+          if (showFormMilestone) add("milestone_banner")
           if (uiState.isEffectiveOrderRandomized) add("anti_bias_badge")
           if (uiState.requiredCriteria.isNotEmpty()) {
             add("req_header")
             uiState.requiredCriteria.forEach { add("crit_${it.id}") }
           }
-          if (uiState.optionalCriteria.isNotEmpty()) {
+          if (showOptionalSection) {
             add("opt_header")
             uiState.optionalCriteria.forEach { add("crit_${it.id}") }
+          } else if (showExpandOptionalButton) {
+            add("expand_optional")
           }
           add("free_note")
         }
@@ -402,7 +434,7 @@ fun DailyEntryScreen(
       val nextId =
         DailyFormFlowLogic.findNextEmptyCriterionId(
           requiredCriteria = uiState.requiredCriteria,
-          optionalCriteria = uiState.optionalCriteria,
+          optionalCriteria = if (showShortCatchUpBanner) emptyList() else uiState.optionalCriteria,
           currentCriterionId = criterion.id,
           updatedDraftValues = updatedValues,
         )
@@ -430,10 +462,12 @@ fun DailyEntryScreen(
       totalRequired = totalRequired,
       showMissingErrorTint = uiState.showMissingRequiredErrors && uiState.missingRequiredCount > 0,
       hasActiveSensors = activeSources.isNotEmpty(),
+      streakDays = uiState.streakSummary.currentStreakDays,
       onPreviousDay = onPreviousDay,
       onNextDay = onNextDay,
       onSelectDate = onSelectDate,
       onOpenPassiveDialog = { showPassiveDialog = true },
+      onStreakClick = onOpenHistoryTab,
       onProgressRingClick = {
         onFlagMissingRequired()
         val nextMissing =
@@ -455,6 +489,26 @@ fun DailyEntryScreen(
       contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+      if (catchUpGuidance != null && !uiState.isEditingExisting) {
+        item(key = "catchup_banner") {
+          GuidedCatchUpBanner(
+            guidance = catchUpGuidance,
+            onStartCatchUp = {
+              onStartGuidedCatchUp(catchUpGuidance.targetDate, catchUpGuidance.recommendShortMode)
+            },
+            onDismiss = onDismissCatchUpBanner,
+          )
+        }
+      }
+
+      if (showShortCatchUpBanner) {
+        item(key = "short_mode_banner") {
+          ShortCatchUpModeBanner(
+            onShowAll = { onToggleShortCatchUpMode(false) },
+          )
+        }
+      }
+
       if (showAssistantItem) {
         item(key = "assistant_chips") {
           AssistantChipsSection(
@@ -462,11 +516,9 @@ fun DailyEntryScreen(
             criteria = uiState.criteria,
             isFormVisible = uiState.isFormVisible,
             isSyncingPassive = uiState.isSyncingPassive,
-            hasActiveSources = activeSources.isNotEmpty(),
             pendingUntrackedProposal = uiState.pendingUntrackedPassiveProposal,
             activeExperiment = activeExp,
             dayRescue = dayRescue,
-            onQuickSyncPassive = onSyncPassiveSensors,
             onAcceptUntrackedProposal = onAcceptUntrackedPassiveProposal,
             onDeclineUntrackedProposal = onDeclineUntrackedPassiveProposal,
             onApplyExperiment = onApplyExperimentToDraft,
@@ -476,6 +528,22 @@ fun DailyEntryScreen(
       }
 
       if (!uiState.isFormVisible && uiState.existingEntry != null) {
+        item(key = "closure_card") {
+          val closure = uiState.lastSaveClosure
+          AnimatedVisibility(
+            visible = closure != null && closure.dateIso == uiState.selectedDateIso,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+          ) {
+            if (closure != null) {
+              EntryClosureCelebrationCard(
+                closure = closure,
+                onDismiss = onDismissSaveClosure,
+              )
+            }
+          }
+        }
+
         item(key = "saved_summary") {
           SavedEntrySummaryCard(
             entry = uiState.existingEntry!!,
@@ -483,6 +551,15 @@ fun DailyEntryScreen(
             onEditClick = onStartEditing,
             onDeleteClick = { showDeleteConfirm = true },
           )
+        }
+
+        if (uiState.analysisMilestone.nextTier != null) {
+          item(key = "milestone_summary_banner") {
+            MilestoneProgressBanner(
+              milestone = uiState.analysisMilestone,
+              onClick = onOpenAnalysisTab,
+            )
+          }
         }
       } else if (!hasFormItems) {
         item(key = "empty_criteria") {
@@ -511,6 +588,15 @@ fun DailyEntryScreen(
           }
         }
       } else {
+        if (showFormMilestone) {
+          item(key = "milestone_banner") {
+            MilestoneProgressBanner(
+              milestone = uiState.analysisMilestone,
+              onClick = onOpenAnalysisTab,
+            )
+          }
+        }
+
         if (uiState.isEffectiveOrderRandomized) {
           item(key = "anti_bias_badge") {
             Row(
@@ -571,7 +657,7 @@ fun DailyEntryScreen(
           }
         }
 
-        if (uiState.optionalCriteria.isNotEmpty()) {
+        if (showOptionalSection) {
           item(key = "opt_header") {
             SectionHeader(
               title = "Facultatifs (${uiState.optionalCriteria.size})",
@@ -596,6 +682,16 @@ fun DailyEntryScreen(
               onAcceptPassiveConflict = { onAcceptPassiveConflict(criterion.id) },
               onDismissPassiveConflict = { onDismissPassiveConflict(criterion.id) },
             )
+          }
+        } else if (showExpandOptionalButton) {
+          item(key = "expand_optional") {
+            OutlinedButton(
+              onClick = { onToggleShortCatchUpMode(false) },
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(10.dp),
+            ) {
+              Text("Afficher aussi les facultatifs (${uiState.optionalCriteria.size})")
+            }
           }
         }
 
@@ -644,6 +740,9 @@ fun DailyEntryScreen(
         isEditingExisting = uiState.isEditingExisting,
         onSaveClick = {
           if (uiState.canSaveCurrentEntry) {
+            if (!view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)) {
+              view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            }
             onSaveEntry()
           } else {
             onFlagMissingRequired()
@@ -677,10 +776,12 @@ private fun CompactJournalHeader(
   totalRequired: Int,
   showMissingErrorTint: Boolean,
   hasActiveSensors: Boolean,
+  streakDays: Int,
   onPreviousDay: () -> Unit,
   onNextDay: () -> Unit,
   onSelectDate: (LocalDate) -> Unit,
   onOpenPassiveDialog: () -> Unit,
+  onStreakClick: () -> Unit,
   onProgressRingClick: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -793,6 +894,26 @@ private fun CompactJournalHeader(
             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = "Jour suivant",
           )
+        }
+
+        if (streakDays > 0) {
+          Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            shape = RoundedCornerShape(999.dp),
+            modifier =
+              Modifier.padding(end = 2.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .clickable { onStreakClick() },
+          ) {
+            Text(
+              text = "🔥 $streakDays",
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onSecondaryContainer,
+              maxLines = 1,
+              modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            )
+          }
         }
 
         IconButton(onClick = onOpenPassiveDialog, modifier = Modifier.size(38.dp)) {
@@ -1257,43 +1378,242 @@ private fun CriterionInputCard(
 }
 
 @Composable
+private fun EntryClosureCelebrationCard(
+  closure: SaveClosureSnapshot,
+  onDismiss: () -> Unit,
+) {
+  Card(
+    colors =
+      CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+      ),
+    border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        val streakPart =
+          if (closure.streakDays > 0) {
+            val dayWord = if (closure.streakDays == 1) "jour" else "jours"
+            " · 🔥 Série : ${closure.streakDays} $dayWord"
+          } else ""
+        Text(
+          text = "✅ Journée enregistrée en ${closure.completionSeconds} s ⚡$streakPart",
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.Bold,
+          color = MaterialTheme.colorScheme.onPrimaryContainer,
+          modifier = Modifier.weight(1f),
+        )
+        IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
+          Icon(
+            imageVector = Icons.Filled.Close,
+            contentDescription = "Fermer le récapitulatif de clôture",
+            modifier = Modifier.size(16.dp),
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+          )
+        }
+      }
+
+      if (closure.todayScoreDisplay != null) {
+        val meanPart =
+          closure.historicalMeanDisplay?.let { " (votre moyenne : $it)" }.orEmpty()
+        Text(
+          text =
+            "Aujourd'hui : ${closure.outcomeLabel.lowercase(Locale.FRENCH)} ${closure.todayScoreDisplay}$meanPart",
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.Medium,
+          color = MaterialTheme.colorScheme.onPrimaryContainer,
+        )
+      }
+
+      Surface(
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+        shape = RoundedCornerShape(10.dp),
+      ) {
+        Text(
+          text = "💡 ${closure.insightText}",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurface,
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun MilestoneProgressBanner(
+  milestone: AnalysisMilestoneProgress,
+  onClick: () -> Unit,
+) {
+  Card(
+    colors =
+      CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+      ),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier.fillMaxWidth().clickable { onClick() },
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = milestone.headlineFr,
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.onSecondaryContainer,
+          modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text = milestone.subtitleFr.substringBefore(" ·"),
+          style = MaterialTheme.typography.labelSmall,
+          fontWeight = FontWeight.Bold,
+          color = MaterialTheme.colorScheme.primary,
+        )
+      }
+      LinearProgressIndicator(
+        progress = { milestone.progressFraction },
+        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)),
+      )
+    }
+  }
+}
+
+@Composable
+private fun GuidedCatchUpBanner(
+  guidance: CatchUpBannerState,
+  onStartCatchUp: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  Surface(
+    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
+    shape = RoundedCornerShape(12.dp),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = guidance.headlineFr,
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.Bold,
+          color = MaterialTheme.colorScheme.onTertiaryContainer,
+          modifier = Modifier.weight(1f),
+        )
+        IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
+          Icon(
+            imageVector = Icons.Filled.Close,
+            contentDescription = "Masquer le rappel de rattrapage",
+            modifier = Modifier.size(16.dp),
+            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+          )
+        }
+      }
+      if (guidance.recallBiasNoteFr != null) {
+        Text(
+          text = guidance.recallBiasNoteFr,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+        )
+      }
+      FilledTonalButton(
+        onClick = onStartCatchUp,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+      ) {
+        Text(guidance.actionLabelFr)
+      }
+    }
+  }
+}
+
+@Composable
+private fun ShortCatchUpModeBanner(
+  onShowAll: () -> Unit,
+) {
+  Surface(
+    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+    shape = RoundedCornerShape(10.dp),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "Version courte · critères nécessaires seulement",
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.Medium,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.weight(1f),
+      )
+      TextButton(onClick = onShowAll) {
+        Text("Tout afficher")
+      }
+    }
+  }
+}
+
+@Composable
 private fun AssistantChipsSection(
   selectedDate: LocalDate,
   criteria: List<Criterion>,
   isFormVisible: Boolean,
   isSyncingPassive: Boolean,
-  hasActiveSources: Boolean,
   pendingUntrackedProposal: Map<String, PassiveValueSuggestion>,
   activeExperiment: Pair<NOf1Experiment, Char>?,
   dayRescue: com.journal.bienetre.analytics.DayRescueSimulation?,
-  onQuickSyncPassive: () -> Unit,
   onAcceptUntrackedProposal: () -> Unit,
   onDeclineUntrackedProposal: () -> Unit,
   onApplyExperiment: (String) -> Unit,
   onOpenRescueSimulator: () -> Unit,
 ) {
   Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-    if ((isFormVisible && hasActiveSources) || activeExperiment != null || (dayRescue != null && dayRescue.topActions.isNotEmpty())) {
+    if (
+      (isFormVisible && isSyncingPassive) ||
+        activeExperiment != null ||
+        (dayRescue != null && dayRescue.topActions.isNotEmpty())
+    ) {
       LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (isFormVisible && hasActiveSources) {
-          item(key = "chip_sync") {
-            AssistChip(
-              onClick = { if (!isSyncingPassive) onQuickSyncPassive() },
-              enabled = !isSyncingPassive,
-              label = {
-                if (isSyncingPassive) {
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                  ) {
-                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
-                    Text("Sync...")
-                  }
-                } else {
-                  Text("Auto-remplir")
-                }
-              },
-            )
+        if (isFormVisible && isSyncingPassive) {
+          item(key = "chip_syncing") {
+            Surface(
+              color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+              shape = RoundedCornerShape(8.dp),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
+                Text(
+                  text = "Capteurs en cours...",
+                  style = MaterialTheme.typography.labelMedium,
+                )
+              }
+            }
           }
         }
 

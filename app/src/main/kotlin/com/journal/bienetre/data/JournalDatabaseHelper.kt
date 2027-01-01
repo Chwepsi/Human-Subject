@@ -617,6 +617,16 @@ class JournalDatabaseHelper(
     db.delete("daily_entries", "date = ?", arrayOf(date))
   }
 
+  fun hasEntryForDate(dateIso: String): Boolean {
+    val db = readableDatabase
+    db.rawQuery(
+      "SELECT 1 FROM daily_entries WHERE date = ? LIMIT 1",
+      arrayOf(dateIso),
+    ).use { cursor ->
+      return cursor.moveToFirst()
+    }
+  }
+
   fun getAllExperiments(): List<NOf1Experiment> {
     val db = readableDatabase
     val list = mutableListOf<NOf1Experiment>()
