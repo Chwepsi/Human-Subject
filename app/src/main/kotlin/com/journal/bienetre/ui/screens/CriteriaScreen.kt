@@ -33,6 +33,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -71,6 +72,7 @@ fun CriteriaScreen(
   onAddCustomCriterion: (String, String, String, String, TrackingMode, CriterionValueType, String, CausalRole) -> Unit,
   onDeleteCustomCriterion: (String) -> Unit,
   onToggleAntiBiasOrder: () -> Unit = {},
+  onToggleAutoAdvance: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var selectedFilter by remember { mutableStateOf(FILTER_ALL) }
@@ -205,16 +207,72 @@ fun CriteriaScreen(
               Text("Nouveau")
             }
           }
-          FilterChip(
-            selected = uiState.antiBiasOrderEnabled,
-            onClick = onToggleAntiBiasOrder,
-            label = {
-              Text(
-                if (uiState.antiBiasOrderEnabled) "Ordre aléatoire des questions : Activé"
-                else "Ordre aléatoire des questions (anti-biais)"
-              )
-            },
+        }
+      }
+    }
+
+    item {
+      Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(14.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Text(
+            text = "Rigueur scientifique & Saisie",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
           )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = "Protocole anti-biais (ordre aléatoire)",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+              )
+              Text(
+                text =
+                  "Mélange les questions subjectives chaque jour — plus rigoureux, un peu plus lent. L'ordre reste figé dès que la saisie du jour a commencé.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Switch(
+              checked = uiState.antiBiasOrderEnabled,
+              onCheckedChange = { onToggleAntiBiasOrder() },
+            )
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = "Passage automatique à la question suivante",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+              )
+              Text(
+                text = "Fait défiler vers le prochain critère vide après un tap sur une note ou Oui/Non.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Switch(
+              checked = uiState.autoAdvanceEnabled,
+              onCheckedChange = { onToggleAutoAdvance() },
+            )
+          }
         }
       }
     }

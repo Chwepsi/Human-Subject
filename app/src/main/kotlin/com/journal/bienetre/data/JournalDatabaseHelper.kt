@@ -9,13 +9,17 @@ import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.DefaultCriteriaCatalog
+import com.journal.bienetre.model.DraftJsonCodec
+import com.journal.bienetre.model.EntryDraft
 import com.journal.bienetre.model.EntryMetadata
 import com.journal.bienetre.model.ExperimentStatus
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.TrackingMode
 
-class JournalDatabaseHelper(context: Context) :
-  SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+class JournalDatabaseHelper(
+  context: Context,
+  dbName: String = REAL_DB_NAME,
+) : SQLiteOpenHelper(context, dbName, null, DB_VERSION) {
 
   override fun onConfigure(db: SQLiteDatabase) {
     super.onConfigure(db)
@@ -89,6 +93,16 @@ class JournalDatabaseHelper(context: Context) :
         manual_adherence TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'ACTIVE',
         created_at INTEGER NOT NULL
+      )
+      """.trimIndent()
+    )
+
+    db.execSQL(
+      """
+      CREATE TABLE drafts (
+        date TEXT PRIMARY KEY,
+        json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
       )
       """.trimIndent()
     )
@@ -186,6 +200,17 @@ class JournalDatabaseHelper(context: Context) :
           db.update("criteria", cv, "id = ?", arrayOf(id))
         }
       }
+    }
+    if (oldVersion < 5) {
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS drafts (
+          date TEXT PRIMARY KEY,
+          json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        )
+        """.trimIndent()
+      )
     }
   }
 
@@ -434,6 +459,120 @@ class JournalDatabaseHelper(context: Context) :
     try {
       db.delete("daily_values", null, null)
       db.delete("daily_entries", null, null)
+      db.delete("drafts", null, null)
+      db.setTransactionSuccessful()
+    } finally {
+      db.endTransaction()
+    }
+  }
+
+  fun getAllDrafts(): Map<String, EntryDraft> {
+    val db = readableDatabase
+    val drafts = mutableMapOf<String, EntryDraft>()
+    db.rawQuery("SELECT date, json, updated_at FROM drafts", null).use { cursor ->
+      while (cursor.moveToNext()) {
+        val date = cursor.getString(0)
+        val json = cursor.getString(1)
+        val updatedAt = cursor.getLong(2)
+        val decoded = DraftJsonCodec.decode(date, json, updatedAt)
+        if (decoded != null) {
+          drafts[date] = decoded
+        }
+      }
+    }
+    return drafts
+  }
+
+  fun saveDraft(draft: EntryDraft) {
+    val db = writableDatabase
+    val cv =
+      ContentValues().apply {
+        put("date", draft.date)
+        put("json", DraftJsonCodec.encode(draft))
+        put("updated_at", draft.updatedAt)
+      }
+    db.insertWithOnConflict("drafts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+  }
+
+  fun deleteDraft(date: String) {
+    val db = writableDatabase
+    db.delete("drafts", "date = ?", arrayOf(date))
+  }
+
+  fun clearAllDrafts() {
+    val db = writableDatabase
+    db.delete("drafts", null, null)
+  }
+
+  fun restoreEntriesAndDrafts(
+    entries: List<DailyEntry>,
+    drafts: Collection<EntryDraft> = emptyList(),
+  ) {
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+      for (entry in entries) {
+        insertEntryInTx(db, entry)
+      }
+      for (draft in drafts) {
+        val cv =
+          ContentValues().apply {
+            put("date", draft.date)
+            put("json", DraftJsonCodec.encode(draft))
+            put("updated_at", draft.updatedAt)
+          }
+        db.insertWithOnConflict("drafts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+      db.setTransactionSuccessful()
+    } finally {
+      db.endTransaction()
+    }
+  }
+
+  fun resetAndLoadDemoDataset(
+    entries: List<DailyEntry>,
+    trackingModesToUpdate: Map<String, TrackingMode>,
+    demoExperiments: List<NOf1Experiment>,
+  ) {
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+      db.delete("drafts", null, null)
+      db.delete("daily_values", null, null)
+      db.delete("daily_entries", null, null)
+      db.delete("n_of_1_experiments", null, null)
+      db.delete("criteria", null, null)
+      for (criterion in DefaultCriteriaCatalog.all) {
+        insertCriterion(db, criterion, conflictIgnore = false)
+      }
+      for ((criterionId, mode) in trackingModesToUpdate) {
+        val values = ContentValues().apply { put("tracking_mode", mode.name) }
+        db.update("criteria", values, "id = ?", arrayOf(criterionId))
+      }
+      for (entry in entries) {
+        insertEntryInTx(db, entry)
+      }
+      for (exp in demoExperiments) {
+        val cv =
+          ContentValues().apply {
+            put("id", exp.id)
+            put("title", exp.title)
+            put("lever_criterion_id", exp.leverCriterionId)
+            put("target_criterion_id", exp.targetCriterionId)
+            put("control_label_a", exp.controlLabelA)
+            put("intervention_label_b", exp.interventionLabelB)
+            put("intervention_raw_value_b", exp.interventionRawValueB)
+            put("control_raw_value_a", exp.controlRawValueA)
+            put("outcome_lag_days", exp.outcomeLagDays)
+            put("start_date", exp.startDate)
+            put("duration_days", exp.durationDays)
+            put("schedule_ab", exp.scheduleAB)
+            put("manual_adherence", formatAdherenceMap(exp.manualAdherenceByDate))
+            put("status", exp.status.name)
+            put("created_at", exp.createdAt)
+          }
+        db.insertWithOnConflict("n_of_1_experiments", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+      }
       db.setTransactionSuccessful()
     } finally {
       db.endTransaction()
@@ -600,7 +739,8 @@ class JournalDatabaseHelper(context: Context) :
   }
 
   companion object {
-    private const val DB_NAME = "journal_bien_etre.db"
-    private const val DB_VERSION = 4
+    const val REAL_DB_NAME = "journal_bien_etre.db"
+    const val DEMO_DB_NAME = "journal_bien_etre_demo.db"
+    private const val DB_VERSION = 5
   }
 }

@@ -6,6 +6,7 @@ import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.CsvDelimiter
 import com.journal.bienetre.model.DailyEntry
+import com.journal.bienetre.model.EntryDraft
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.TrackingMode
 import java.io.File
@@ -13,21 +14,51 @@ import java.time.LocalDate
 
 class JournalRepository(context: Context) {
   private val appContext = context.applicationContext
-  private val dbHelper = JournalDatabaseHelper(appContext)
+  private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  private val realDbHelper = JournalDatabaseHelper(appContext, JournalDatabaseHelper.REAL_DB_NAME)
+  private val demoDbHelper by lazy {
+    JournalDatabaseHelper(appContext, JournalDatabaseHelper.DEMO_DB_NAME)
+  }
+
+  var isDemoMode: Boolean = prefs.getBoolean(KEY_DEMO_MODE, false)
+    private set
+
+  private val activeDb: JournalDatabaseHelper
+    get() = if (isDemoMode) demoDbHelper else realDbHelper
 
   private val internalCsvFile: File
-    get() = File(appContext.filesDir, INTERNAL_CSV_NAME)
+    get() = File(appContext.filesDir, if (isDemoMode) DEMO_INTERNAL_CSV_NAME else INTERNAL_CSV_NAME)
 
-  fun getAllCriteria(): List<Criterion> = dbHelper.getAllCriteria()
+  fun getAllCriteria(): List<Criterion> = activeDb.getAllCriteria()
 
-  fun getAllEntries(): List<DailyEntry> = dbHelper.getAllEntries()
+  fun getAllEntries(): List<DailyEntry> = activeDb.getAllEntries()
+
+  fun getAllDrafts(): Map<String, EntryDraft> = activeDb.getAllDrafts()
+
+  fun saveDraft(draft: EntryDraft) {
+    activeDb.saveDraft(draft)
+  }
+
+  fun deleteDraft(date: String) {
+    activeDb.deleteDraft(date)
+  }
 
   fun saveDailyEntry(
     entry: DailyEntry,
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
   ) {
-    dbHelper.saveDailyEntry(entry)
+    activeDb.saveDailyEntry(entry)
+    syncInternalCsv(delimiter, includeMetadata)
+  }
+
+  fun restoreDailyEntries(
+    entries: List<DailyEntry>,
+    drafts: Collection<EntryDraft> = emptyList(),
+    delimiter: CsvDelimiter = CsvDelimiter.COMMA,
+    includeMetadata: Boolean = false,
+  ) {
+    activeDb.restoreEntriesAndDrafts(entries, drafts)
     syncInternalCsv(delimiter, includeMetadata)
   }
 
@@ -36,7 +67,7 @@ class JournalRepository(context: Context) {
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
   ) {
-    dbHelper.deleteDailyEntry(date)
+    activeDb.deleteDailyEntry(date)
     syncInternalCsv(delimiter, includeMetadata)
   }
 
@@ -46,12 +77,12 @@ class JournalRepository(context: Context) {
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
   ) {
-    dbHelper.updateTrackingMode(criterionId, mode)
+    activeDb.updateTrackingMode(criterionId, mode)
     syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun updateCausalRole(criterionId: String, role: CausalRole) {
-    dbHelper.updateCausalRole(criterionId, role)
+    activeDb.updateCausalRole(criterionId, role)
   }
 
   fun addCustomCriterion(
@@ -67,7 +98,7 @@ class JournalRepository(context: Context) {
     includeMetadata: Boolean = false,
   ): Criterion {
     val created =
-      dbHelper.addCustomCriterion(
+      activeDb.addCustomCriterion(
         label = label,
         category = category,
         lowLabel = lowLabel,
@@ -86,7 +117,7 @@ class JournalRepository(context: Context) {
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
   ) {
-    dbHelper.deleteCustomCriterion(criterionId)
+    activeDb.deleteCustomCriterion(criterionId)
     syncInternalCsv(delimiter, includeMetadata)
   }
 
@@ -96,7 +127,7 @@ class JournalRepository(context: Context) {
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
   ) {
-    dbHelper.restoreCustomCriterion(criterion, valuesByDate)
+    activeDb.restoreCustomCriterion(criterion, valuesByDate)
     syncInternalCsv(delimiter, includeMetadata)
   }
 
@@ -105,49 +136,61 @@ class JournalRepository(context: Context) {
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
   ): Int {
-    val criteria = dbHelper.getAllCriteria()
+    val criteria = activeDb.getAllCriteria()
     val parsed = CsvExporter.parseCsv(csvContent, criteria)
     if (parsed.isEmpty()) return 0
     for (entry in parsed) {
-      dbHelper.saveDailyEntry(entry)
+      activeDb.saveDailyEntry(entry)
     }
     syncInternalCsv(delimiter, includeMetadata)
     return parsed.size
   }
 
-  fun loadDemoEntries(
+  fun activateDemoMode(
     entries: List<DailyEntry>,
     trackingModesToUpdate: Map<String, TrackingMode>,
     demoExperiments: List<NOf1Experiment> = emptyList(),
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
   ) {
-    dbHelper.replaceAllEntries(entries, trackingModesToUpdate)
-    dbHelper.replaceAllExperiments(demoExperiments)
+    isDemoMode = true
+    prefs.edit().putBoolean(KEY_DEMO_MODE, true).apply()
+    demoDbHelper.resetAndLoadDemoDataset(entries, trackingModesToUpdate, demoExperiments)
     syncInternalCsv(delimiter, includeMetadata)
   }
 
-  fun getAllExperiments(): List<NOf1Experiment> = dbHelper.getAllExperiments()
+  fun deactivateDemoMode(
+    delimiter: CsvDelimiter = CsvDelimiter.COMMA,
+    includeMetadata: Boolean = false,
+  ) {
+    isDemoMode = false
+    prefs.edit().putBoolean(KEY_DEMO_MODE, false).apply()
+    demoDbHelper.clearAllEntries()
+    demoDbHelper.replaceAllExperiments(emptyList())
+    syncInternalCsv(delimiter, includeMetadata)
+  }
+
+  fun getAllExperiments(): List<NOf1Experiment> = activeDb.getAllExperiments()
 
   fun saveExperiment(experiment: NOf1Experiment) {
-    dbHelper.saveExperiment(experiment)
+    activeDb.saveExperiment(experiment)
   }
 
   fun deleteExperiment(id: String) {
-    dbHelper.deleteExperiment(id)
+    activeDb.deleteExperiment(id)
   }
 
   fun clearAllEntries(
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
   ) {
-    dbHelper.clearAllEntries()
+    activeDb.clearAllEntries()
     syncInternalCsv(delimiter, includeMetadata)
   }
 
   fun buildCsvContent(delimiter: CsvDelimiter, includeMetadata: Boolean = false): String {
-    val criteria = dbHelper.getAllCriteria()
-    val entries = dbHelper.getAllEntries()
+    val criteria = activeDb.getAllCriteria()
+    val entries = activeDb.getAllEntries()
     return CsvExporter.generateCsv(criteria, entries, delimiter.char, includeMetadata)
   }
 
@@ -161,7 +204,8 @@ class JournalRepository(context: Context) {
 
   fun prepareShareFile(delimiter: CsvDelimiter, includeMetadata: Boolean = false): File {
     val exportDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-    val target = File(exportDir, "journal_bien_etre_${LocalDate.now()}.csv")
+    val prefix = if (isDemoMode) "journal_bien_etre_demo" else "journal_bien_etre"
+    val target = File(exportDir, "${prefix}_${LocalDate.now()}.csv")
     val csv = buildCsvContent(delimiter, includeMetadata)
     target.writeText(csv, Charsets.UTF_8)
     return target
@@ -169,5 +213,8 @@ class JournalRepository(context: Context) {
 
   companion object {
     const val INTERNAL_CSV_NAME = "journal_bien_etre.csv"
+    const val DEMO_INTERNAL_CSV_NAME = "journal_bien_etre_demo.csv"
+    private const val PREFS_NAME = "journal_prefs"
+    private const val KEY_DEMO_MODE = "demo_mode_active"
   }
 }

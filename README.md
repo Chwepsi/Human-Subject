@@ -67,9 +67,3 @@ storePassword=...
 keyAlias=journal-release
 keyPassword=...
 ```
-
----
-
-## Licence
-
-Distribué sous licence [MIT](LICENSE).

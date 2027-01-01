@@ -23,6 +23,8 @@ import com.journal.bienetre.model.CriterionSmartDefaults
 import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.CsvDelimiter
 import com.journal.bienetre.model.DailyEntry
+import com.journal.bienetre.model.DailyFormFlowLogic
+import com.journal.bienetre.model.EntryDraft
 import com.journal.bienetre.model.EntryMetadata
 import com.journal.bienetre.model.ExperimentStatus
 import com.journal.bienetre.model.NOf1Experiment
@@ -36,13 +38,13 @@ import java.time.ZonedDateTime
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.random.Random
 
 data class DeletedCustomCriterionBackup(
   val criterion: Criterion,
@@ -50,16 +52,27 @@ data class DeletedCustomCriterionBackup(
   val draftValue: String?,
 )
 
+data class ClearedJournalBackup(
+  val entries: List<DailyEntry>,
+  val drafts: Map<String, EntryDraft>,
+)
+
 data class JournalUiState(
   val selectedDate: LocalDate = LocalDate.now(),
   val criteria: List<Criterion> = emptyList(),
   val entriesByDate: Map<String, DailyEntry> = emptyMap(),
+  val draftsByDate: Map<String, EntryDraft> = emptyMap(),
   val draftValues: Map<String, String> = emptyMap(),
   val draftComment: String = "",
   val isEditingExisting: Boolean = false,
+  val currentFrozenOrderIds: List<String> = emptyList(),
+  val currentOrderCounterbalanced: Boolean? = null,
+  val showMissingRequiredErrors: Boolean = false,
   val delimiter: CsvDelimiter = CsvDelimiter.COMMA,
   val includeMetadataInCsv: Boolean = false,
   val antiBiasOrderEnabled: Boolean = false,
+  val autoAdvanceEnabled: Boolean = true,
+  val isDemoMode: Boolean = false,
   val analysisTargetId: String = "satisfaction",
   val analysisGoal: OptimizationGoal = OptimizationGoal.MAXIMIZE,
   val applyBiasCorrections: Boolean = true,
@@ -84,21 +97,35 @@ data class JournalUiState(
   val isFormVisible: Boolean
     get() = existingEntry == null || isEditingExisting
 
+  val isEffectiveOrderRandomized: Boolean
+    get() = currentOrderCounterbalanced ?: antiBiasOrderEnabled
+
+  val hasUnsavedDraft: Boolean
+    get() =
+      DailyFormFlowLogic.shouldPersistDraft(
+        existingEntry = existingEntry,
+        draftValues = draftValues,
+        draftComment = draftComment,
+        isEditingExisting = isEditingExisting,
+      )
+
   val requiredCriteria: List<Criterion>
-    get() = orderCriteriaForForm(criteria.filter { it.trackingMode == TrackingMode.REQUIRED })
+    get() =
+      DailyFormFlowLogic.computeOrderedCriteria(
+        list = criteria.filter { it.trackingMode == TrackingMode.REQUIRED },
+        date = selectedDate,
+        antiBiasEnabled = isEffectiveOrderRandomized,
+        frozenOrderIds = currentFrozenOrderIds,
+      )
 
   val optionalCriteria: List<Criterion>
-    get() = orderCriteriaForForm(criteria.filter { it.trackingMode == TrackingMode.OPTIONAL })
-
-  private fun orderCriteriaForForm(list: List<Criterion>): List<Criterion> {
-    if (!antiBiasOrderEnabled || list.size <= 1) return list
-    val objective = list.filter { it.valueType != CriterionValueType.SCALE_5 }
-    val subjective = list.filter { it.valueType == CriterionValueType.SCALE_5 }
-    val shuffledSubjective =
-      if (subjective.size <= 1) subjective
-      else subjective.shuffled(Random(selectedDate.toEpochDay()))
-    return objective + shuffledSubjective
-  }
+    get() =
+      DailyFormFlowLogic.computeOrderedCriteria(
+        list = criteria.filter { it.trackingMode == TrackingMode.OPTIONAL },
+        date = selectedDate,
+        antiBiasEnabled = isEffectiveOrderRandomized,
+        frozenOrderIds = currentFrozenOrderIds,
+      )
 
   val missingRequiredCount: Int
     get() =
@@ -180,12 +207,15 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
           } ?: CsvDelimiter.COMMA,
         includeMetadataInCsv = prefs.getBoolean(KEY_CSV_INCLUDE_METADATA, false),
         antiBiasOrderEnabled = prefs.getBoolean(KEY_ANTI_BIAS_ORDER, false),
+        autoAdvanceEnabled = prefs.getBoolean(KEY_AUTO_ADVANCE, true),
+        isDemoMode = repository.isDemoMode,
         passiveCapabilities = PassiveCollectorManager.getCapabilitiesStatus(application),
       )
     )
   val uiState: StateFlow<JournalUiState> = _uiState.asStateFlow()
 
   private var analysisJob: Job? = null
+  private var draftSaveJob: Job? = null
 
   // Passive form paradata session tracking
   private var sessionActiveDurationMs: Long = 0L
@@ -196,6 +226,11 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
   init {
     reloadAll(keepDraft = false)
     repository.syncInternalCsv(_uiState.value.delimiter, _uiState.value.includeMetadataInCsv)
+  }
+
+  override fun onCleared() {
+    flushPendingDraft()
+    super.onCleared()
   }
 
   private fun resetSessionTelemetry() {
@@ -217,12 +252,118 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     sessionInteractionCount++
   }
 
+  private fun freezeOrderIfStarting(state: JournalUiState): Pair<List<String>, Boolean> {
+    if (state.currentFrozenOrderIds.isNotEmpty()) {
+      return state.currentFrozenOrderIds to state.isEffectiveOrderRandomized
+    }
+    val ids = (state.requiredCriteria + state.optionalCriteria).map { it.id }
+    return ids to state.antiBiasOrderEnabled
+  }
+
+  private fun buildDraftForState(state: JournalUiState): EntryDraft? {
+    val shouldPersist =
+      DailyFormFlowLogic.shouldPersistDraft(
+        existingEntry = state.existingEntry,
+        draftValues = state.draftValues,
+        draftComment = state.draftComment,
+        isEditingExisting = state.isEditingExisting,
+      )
+    if (!shouldPersist) return null
+    return EntryDraft(
+      date = state.selectedDateIso,
+      values = state.draftValues,
+      comment = state.draftComment,
+      isEditingExisting = state.isEditingExisting,
+      frozenOrderIds = state.currentFrozenOrderIds,
+      orderCounterbalanced = state.isEffectiveOrderRandomized,
+      activeDurationMs = sessionActiveDurationMs,
+      interactionCount = sessionInteractionCount,
+      updatedAt = System.currentTimeMillis(),
+    )
+  }
+
+  private fun applyDraftStateAndSyncMap(
+    current: JournalUiState,
+    nextValues: Map<String, String>,
+    nextComment: String,
+    isEditingExisting: Boolean = current.isEditingExisting,
+    frozenOrderIds: List<String> = current.currentFrozenOrderIds,
+    orderCounterbalanced: Boolean? = current.currentOrderCounterbalanced,
+    passiveSourceBadgesForDraft: Map<String, String> = current.passiveSourceBadgesForDraft,
+    passiveConflictSuggestionsForDraft: Map<String, PassiveValueSuggestion> =
+      current.passiveConflictSuggestionsForDraft,
+  ): JournalUiState {
+    val shouldPersist =
+      DailyFormFlowLogic.shouldPersistDraft(
+        existingEntry = current.existingEntry,
+        draftValues = nextValues,
+        draftComment = nextComment,
+        isEditingExisting = isEditingExisting,
+      )
+    val resetFreezeForEmptyNew = current.existingEntry == null && !shouldPersist
+    val resolvedFrozenIds = if (resetFreezeForEmptyNew) emptyList() else frozenOrderIds
+    val resolvedCounterbalanced = if (resetFreezeForEmptyNew) null else orderCounterbalanced
+
+    val candidate =
+      current.copy(
+        draftValues = nextValues,
+        draftComment = nextComment,
+        isEditingExisting = isEditingExisting,
+        currentFrozenOrderIds = resolvedFrozenIds,
+        currentOrderCounterbalanced = resolvedCounterbalanced,
+        passiveSourceBadgesForDraft = passiveSourceBadgesForDraft,
+        passiveConflictSuggestionsForDraft = passiveConflictSuggestionsForDraft,
+      )
+    val draft = buildDraftForState(candidate)
+    val nextDraftsMap =
+      if (draft != null) current.draftsByDate + (current.selectedDateIso to draft)
+      else current.draftsByDate - current.selectedDateIso
+    return candidate.copy(draftsByDate = nextDraftsMap)
+  }
+
+  private fun persistDraftSnapshot(state: JournalUiState) {
+    val draft = buildDraftForState(state)
+    if (draft != null) {
+      repository.saveDraft(draft)
+    } else {
+      repository.deleteDraft(state.selectedDateIso)
+    }
+  }
+
+  private fun scheduleDraftSave(debounceMs: Long = 300L) {
+    draftSaveJob?.cancel()
+    draftSaveJob =
+      viewModelScope.launch {
+        delay(debounceMs)
+        persistDraftSnapshot(_uiState.value)
+      }
+  }
+
+  fun flushPendingDraft() {
+    draftSaveJob?.cancel()
+    draftSaveJob = null
+    persistDraftSnapshot(_uiState.value)
+  }
+
   private fun reloadAll(keepDraft: Boolean) {
     val criteria = repository.getAllCriteria()
     val entries = repository.getAllEntries().associateBy { it.date }
+    val drafts = repository.getAllDrafts()
     val experiments = repository.getAllExperiments()
     val caps = PassiveCollectorManager.getCapabilitiesStatus(getApplication())
-    if (!keepDraft) resetSessionTelemetry()
+    val demoMode = repository.isDemoMode
+
+    var restoredDraftForSelected: EntryDraft? = null
+    if (!keepDraft) {
+      resetSessionTelemetry()
+      restoredDraftForSelected = drafts[_uiState.value.selectedDateIso]
+      if (restoredDraftForSelected != null) {
+        sessionActiveDurationMs = restoredDraftForSelected.activeDurationMs
+        sessionInteractionCount = restoredDraftForSelected.interactionCount
+        lastInteractionElapsedMs = SystemClock.elapsedRealtime()
+      }
+    }
+
     _uiState.update { current ->
       val existing = entries[current.selectedDateIso]
       val validTargetId =
@@ -236,22 +377,48 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         current.copy(
           criteria = criteria,
           entriesByDate = entries,
+          draftsByDate = drafts,
           experiments = experiments,
           passiveCapabilities = caps,
+          isDemoMode = demoMode,
+          analysisTargetId = validTargetId,
+        )
+      } else if (restoredDraftForSelected != null) {
+        current.copy(
+          criteria = criteria,
+          entriesByDate = entries,
+          draftsByDate = drafts,
+          experiments = experiments,
+          passiveCapabilities = caps,
+          isDemoMode = demoMode,
+          draftValues = restoredDraftForSelected.values,
+          draftComment = restoredDraftForSelected.comment,
+          isEditingExisting = existing != null,
+          currentFrozenOrderIds = restoredDraftForSelected.frozenOrderIds,
+          currentOrderCounterbalanced = restoredDraftForSelected.orderCounterbalanced,
+          showMissingRequiredErrors = false,
+          passiveSourceBadgesForDraft = emptyMap(),
+          passiveConflictSuggestionsForDraft = emptyMap(),
+          pendingUntrackedPassiveProposal = emptyMap(),
           analysisTargetId = validTargetId,
         )
       } else {
         current.copy(
           criteria = criteria,
           entriesByDate = entries,
+          draftsByDate = drafts,
           experiments = experiments,
           passiveCapabilities = caps,
+          isDemoMode = demoMode,
           draftValues = existing?.values ?: emptyMap(),
           draftComment = existing?.comment ?: "",
+          isEditingExisting = false,
+          currentFrozenOrderIds = emptyList(),
+          currentOrderCounterbalanced = null,
+          showMissingRequiredErrors = false,
           passiveSourceBadgesForDraft = emptyMap(),
           passiveConflictSuggestionsForDraft = emptyMap(),
           pendingUntrackedPassiveProposal = emptyMap(),
-          isEditingExisting = false,
           analysisTargetId = validTargetId,
         )
       }
@@ -315,18 +482,48 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
   fun selectDate(date: LocalDate) {
     val today = LocalDate.now()
     val clamped = if (date.isAfter(today)) today else date
+    if (clamped == _uiState.value.selectedDate) return
+
+    flushPendingDraft()
     resetSessionTelemetry()
+
+    val targetIso = clamped.toString()
+    val restoredDraft = _uiState.value.draftsByDate[targetIso]
+    if (restoredDraft != null) {
+      sessionActiveDurationMs = restoredDraft.activeDurationMs
+      sessionInteractionCount = restoredDraft.interactionCount
+      lastInteractionElapsedMs = SystemClock.elapsedRealtime()
+    }
+
     _uiState.update { current ->
-      val existing = current.entriesByDate[clamped.toString()]
-      current.copy(
-        selectedDate = clamped,
-        draftValues = existing?.values ?: emptyMap(),
-        draftComment = existing?.comment ?: "",
-        passiveSourceBadgesForDraft = emptyMap(),
-        passiveConflictSuggestionsForDraft = emptyMap(),
-        pendingUntrackedPassiveProposal = emptyMap(),
-        isEditingExisting = false,
-      )
+      val existing = current.entriesByDate[targetIso]
+      if (restoredDraft != null) {
+        current.copy(
+          selectedDate = clamped,
+          draftValues = restoredDraft.values,
+          draftComment = restoredDraft.comment,
+          isEditingExisting = existing != null,
+          currentFrozenOrderIds = restoredDraft.frozenOrderIds,
+          currentOrderCounterbalanced = restoredDraft.orderCounterbalanced,
+          showMissingRequiredErrors = false,
+          passiveSourceBadgesForDraft = emptyMap(),
+          passiveConflictSuggestionsForDraft = emptyMap(),
+          pendingUntrackedPassiveProposal = emptyMap(),
+        )
+      } else {
+        current.copy(
+          selectedDate = clamped,
+          draftValues = existing?.values ?: emptyMap(),
+          draftComment = existing?.comment ?: "",
+          isEditingExisting = false,
+          currentFrozenOrderIds = emptyList(),
+          currentOrderCounterbalanced = null,
+          showMissingRequiredErrors = false,
+          passiveSourceBadgesForDraft = emptyMap(),
+          passiveConflictSuggestionsForDraft = emptyMap(),
+          pendingUntrackedPassiveProposal = emptyMap(),
+        )
+      }
     }
   }
 
@@ -345,79 +542,129 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     if (_uiState.value.draftValues[criterionId] == rawValue) return
     recordFormInteraction()
     _uiState.update { current ->
+      val (frozenIds, counterbalanced) = freezeOrderIfStarting(current)
       val nextValues = current.draftValues.toMutableMap()
       nextValues[criterionId] = rawValue
-      current.copy(
-        draftValues = nextValues,
+      applyDraftStateAndSyncMap(
+        current = current,
+        nextValues = nextValues,
+        nextComment = current.draftComment,
+        frozenOrderIds = frozenIds,
+        orderCounterbalanced = counterbalanced,
         passiveSourceBadgesForDraft = current.passiveSourceBadgesForDraft - criterionId,
-        passiveConflictSuggestionsForDraft = current.passiveConflictSuggestionsForDraft - criterionId,
+        passiveConflictSuggestionsForDraft =
+          current.passiveConflictSuggestionsForDraft - criterionId,
       )
     }
+    scheduleDraftSave()
   }
 
   fun setRawValue(criterionId: String, rawValue: String) {
     recordFormInteraction()
     _uiState.update { current ->
+      val (frozenIds, counterbalanced) = freezeOrderIfStarting(current)
       val nextValues = current.draftValues.toMutableMap()
       if (rawValue.isEmpty()) {
         nextValues.remove(criterionId)
       } else {
         nextValues[criterionId] = rawValue
       }
-      current.copy(
-        draftValues = nextValues,
+      applyDraftStateAndSyncMap(
+        current = current,
+        nextValues = nextValues,
+        nextComment = current.draftComment,
+        frozenOrderIds = frozenIds,
+        orderCounterbalanced = counterbalanced,
         passiveSourceBadgesForDraft = current.passiveSourceBadgesForDraft - criterionId,
-        passiveConflictSuggestionsForDraft = current.passiveConflictSuggestionsForDraft - criterionId,
+        passiveConflictSuggestionsForDraft =
+          current.passiveConflictSuggestionsForDraft - criterionId,
       )
     }
+    scheduleDraftSave()
   }
 
   fun clearValue(criterionId: String) {
     recordFormInteraction()
     _uiState.update { current ->
-      current.copy(
-        draftValues = current.draftValues - criterionId,
+      applyDraftStateAndSyncMap(
+        current = current,
+        nextValues = current.draftValues - criterionId,
+        nextComment = current.draftComment,
         passiveSourceBadgesForDraft = current.passiveSourceBadgesForDraft - criterionId,
-        passiveConflictSuggestionsForDraft = current.passiveConflictSuggestionsForDraft - criterionId,
+        passiveConflictSuggestionsForDraft =
+          current.passiveConflictSuggestionsForDraft - criterionId,
       )
     }
+    scheduleDraftSave()
   }
 
   fun setComment(comment: String) {
     recordFormInteraction()
-    _uiState.update { it.copy(draftComment = comment) }
+    _uiState.update { current ->
+      val (frozenIds, counterbalanced) = freezeOrderIfStarting(current)
+      applyDraftStateAndSyncMap(
+        current = current,
+        nextValues = current.draftValues,
+        nextComment = comment,
+        frozenOrderIds = frozenIds,
+        orderCounterbalanced = counterbalanced,
+      )
+    }
+    scheduleDraftSave()
+  }
+
+  fun flagMissingRequiredFields() {
+    _uiState.update { it.copy(showMissingRequiredErrors = true) }
   }
 
   fun startEditingExisting() {
     resetSessionTelemetry()
     _uiState.update { current ->
       val existing = current.existingEntry ?: return@update current
+      val (frozenIds, counterbalanced) = freezeOrderIfStarting(current)
       current.copy(
         draftValues = existing.values,
         draftComment = existing.comment,
         isEditingExisting = true,
+        currentFrozenOrderIds = frozenIds,
+        currentOrderCounterbalanced = counterbalanced,
+        showMissingRequiredErrors = false,
       )
     }
   }
 
   fun cancelEditingExisting() {
+    draftSaveJob?.cancel()
+    draftSaveJob = null
+    val dateIso = _uiState.value.selectedDateIso
+    repository.deleteDraft(dateIso)
     resetSessionTelemetry()
     _uiState.update { current ->
       val existing = current.existingEntry
       current.copy(
         draftValues = existing?.values ?: emptyMap(),
         draftComment = existing?.comment ?: "",
+        draftsByDate = current.draftsByDate - dateIso,
         passiveSourceBadgesForDraft = emptyMap(),
         passiveConflictSuggestionsForDraft = emptyMap(),
         pendingUntrackedPassiveProposal = emptyMap(),
         isEditingExisting = false,
+        currentFrozenOrderIds = emptyList(),
+        currentOrderCounterbalanced = null,
+        showMissingRequiredErrors = false,
       )
     }
   }
 
   fun saveCurrentEntry(): Boolean {
     val state = _uiState.value
-    if (!state.canSaveCurrentEntry) return false
+    if (!state.canSaveCurrentEntry) {
+      flagMissingRequiredFields()
+      return false
+    }
+
+    draftSaveJob?.cancel()
+    draftSaveJob = null
 
     val criteriaById = state.criteria.associateBy { it.id }
     val trackedIds =
@@ -452,7 +699,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         editCount = if (isUpdatingExisting) (prevMeta?.editCount ?: 0) + 1 else 0,
         retrospectiveDelayHours = delayHours,
         submitMinutesOfDay = nowZoned.hour * 60 + nowZoned.minute,
-        orderCounterbalanced = state.antiBiasOrderEnabled,
+        orderCounterbalanced = state.isEffectiveOrderRandomized,
         passiveSensorCount =
           maxOf(sessionPassiveSensorCount, prevMeta?.passiveSensorCount ?: 0),
       )
@@ -466,14 +713,29 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         metadata = metadata,
       )
     repository.saveDailyEntry(entry, state.delimiter, state.includeMetadataInCsv)
+    repository.deleteDraft(state.selectedDateIso)
     reloadAll(keepDraft = false)
     return true
   }
 
-  fun deleteEntry(dateIso: String) {
+  fun deleteEntryWithBackup(dateIso: String): DailyEntry? {
+    flushPendingDraft()
     val state = _uiState.value
+    val backup = state.entriesByDate[dateIso] ?: return null
+    repository.deleteDraft(dateIso)
     repository.deleteDailyEntry(dateIso, state.delimiter, state.includeMetadataInCsv)
     reloadAll(keepDraft = false)
+    return backup
+  }
+
+  fun deleteEntry(dateIso: String) {
+    deleteEntryWithBackup(dateIso)
+  }
+
+  fun restoreDeletedEntry(entry: DailyEntry) {
+    val state = _uiState.value
+    repository.saveDailyEntry(entry, state.delimiter, state.includeMetadataInCsv)
+    reloadAll(keepDraft = state.selectedDateIso != entry.date)
   }
 
   fun setTrackingMode(criterionId: String, mode: TrackingMode) {
@@ -618,6 +880,12 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     _uiState.update { it.copy(antiBiasOrderEnabled = next) }
   }
 
+  fun toggleAutoAdvance() {
+    val next = !_uiState.value.autoAdvanceEnabled
+    prefs.edit().putBoolean(KEY_AUTO_ADVANCE, next).apply()
+    _uiState.update { it.copy(autoAdvanceEnabled = next) }
+  }
+
   fun toggleApplyBiasCorrections() {
     _uiState.update { it.copy(applyBiasCorrections = !it.applyBiasCorrections) }
     refreshRegressionAnalysis()
@@ -645,19 +913,25 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
 
   fun applyRescueActionToToday(criterionId: String, rawValue: String) {
     val today = LocalDate.now()
-    val state = _uiState.value
-    val existingToday = state.entriesByDate[today.toString()]
+    if (_uiState.value.selectedDate != today) {
+      selectDate(today)
+    }
+    recordFormInteraction()
     _uiState.update { current ->
-      val baseValues =
-        if (current.selectedDate == today) current.draftValues
-        else existingToday?.values.orEmpty()
-      current.copy(
-        selectedDate = today,
-        isEditingExisting = existingToday != null,
-        draftValues = baseValues + (criterionId to rawValue),
-        draftComment = if (current.selectedDate == today) current.draftComment else existingToday?.comment.orEmpty(),
+      val existingToday = current.entriesByDate[today.toString()]
+      val isEditing = existingToday != null
+      val (frozenIds, counterbalanced) = freezeOrderIfStarting(current)
+      val nextValues = current.draftValues + (criterionId to rawValue)
+      applyDraftStateAndSyncMap(
+        current = current,
+        nextValues = nextValues,
+        nextComment = current.draftComment,
+        isEditingExisting = isEditing,
+        frozenOrderIds = frozenIds,
+        orderCounterbalanced = counterbalanced,
       )
     }
+    scheduleDraftSave()
     refreshRegressionAnalysis()
   }
 
@@ -700,16 +974,24 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         else -> null
       }
     if (valueToApply != null) {
-      val existing = _uiState.value.entriesByDate[date.toString()]
       if (_uiState.value.selectedDate != date) {
         selectDate(date)
       }
+      recordFormInteraction()
       _uiState.update { current ->
-        current.copy(
+        val existing = current.entriesByDate[date.toString()]
+        val (frozenIds, counterbalanced) = freezeOrderIfStarting(current)
+        val nextValues = current.draftValues + (exp.leverCriterionId to valueToApply)
+        applyDraftStateAndSyncMap(
+          current = current,
+          nextValues = nextValues,
+          nextComment = current.draftComment,
           isEditingExisting = existing != null,
-          draftValues = current.draftValues + (exp.leverCriterionId to valueToApply),
+          frozenOrderIds = frozenIds,
+          orderCounterbalanced = counterbalanced,
         )
       }
+      scheduleDraftSave()
     }
     recordExperimentAdherence(experimentId, date.toString(), true)
   }
@@ -780,15 +1062,34 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
         plan.conflicts.forEach { (id, sug) -> nextConflicts[id] = sug }
         plan.autoFilledValues.keys.forEach { id -> nextConflicts.remove(id) }
 
-        current.copy(
-          draftValues = nextDraft,
+        val updated =
+          if (plan.autoFilledValues.isNotEmpty()) {
+            val (frozenIds, counterbalanced) = freezeOrderIfStarting(current)
+            applyDraftStateAndSyncMap(
+              current = current,
+              nextValues = nextDraft,
+              nextComment = current.draftComment,
+              frozenOrderIds = frozenIds,
+              orderCounterbalanced = counterbalanced,
+              passiveSourceBadgesForDraft = nextBadges,
+              passiveConflictSuggestionsForDraft = nextConflicts,
+            )
+          } else {
+            current.copy(
+              passiveSourceBadgesForDraft = nextBadges,
+              passiveConflictSuggestionsForDraft = nextConflicts,
+            )
+          }
+
+        updated.copy(
           passiveCapabilities = caps,
-          passiveSourceBadgesForDraft = nextBadges,
-          passiveConflictSuggestionsForDraft = nextConflicts,
           pendingUntrackedPassiveProposal = plan.untrackedProposals,
           isSyncingPassive = false,
           lastPassiveSyncMessage = buildPassiveSyncSummary(res.diagnosticsMessage, plan),
         )
+      }
+      if (planResult?.autoFilledValues?.isNotEmpty() == true) {
+        scheduleDraftSave()
       }
       val finalMessage =
         planResult?.let { buildPassiveSyncSummary(res.diagnosticsMessage, it) }
@@ -822,14 +1123,20 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     val suggestion = _uiState.value.passiveConflictSuggestionsForDraft[criterionId] ?: return
     recordFormInteraction()
     _uiState.update { current ->
-      current.copy(
-        draftValues = current.draftValues + (criterionId to suggestion.rawValue),
+      val (frozenIds, counterbalanced) = freezeOrderIfStarting(current)
+      applyDraftStateAndSyncMap(
+        current = current,
+        nextValues = current.draftValues + (criterionId to suggestion.rawValue),
+        nextComment = current.draftComment,
+        frozenOrderIds = frozenIds,
+        orderCounterbalanced = counterbalanced,
         passiveSourceBadgesForDraft =
           current.passiveSourceBadgesForDraft + (criterionId to suggestion.source),
         passiveConflictSuggestionsForDraft =
           current.passiveConflictSuggestionsForDraft - criterionId,
       )
     }
+    scheduleDraftSave()
   }
 
   fun dismissPassiveConflictSuggestion(criterionId: String) {
@@ -860,18 +1167,27 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     _uiState.update { current ->
       val nextDraft = current.draftValues.toMutableMap()
       val nextBadges = current.passiveSourceBadgesForDraft.toMutableMap()
+      var changed = false
       proposals.forEach { (id, sug) ->
         if (nextDraft[id].isNullOrBlank()) {
           nextDraft[id] = sug.rawValue
           nextBadges[id] = sug.source
+          changed = true
         }
       }
-      current.copy(
-        draftValues = nextDraft,
+      val (frozenIds, counterbalanced) =
+        if (changed) freezeOrderIfStarting(current)
+        else current.currentFrozenOrderIds to current.currentOrderCounterbalanced
+      applyDraftStateAndSyncMap(
+        current = current,
+        nextValues = nextDraft,
+        nextComment = current.draftComment,
+        frozenOrderIds = frozenIds,
+        orderCounterbalanced = counterbalanced,
         passiveSourceBadgesForDraft = nextBadges,
-        pendingUntrackedPassiveProposal = emptyMap(),
-      )
+      ).copy(pendingUntrackedPassiveProposal = emptyMap())
     }
+    scheduleDraftSave()
     reloadAll(keepDraft = true)
   }
 
@@ -901,11 +1217,17 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun loadDemoData90Days() {
+    if (!repository.isDemoMode) {
+      flushPendingDraft()
+    } else {
+      draftSaveJob?.cancel()
+      draftSaveJob = null
+    }
     val today = LocalDate.now()
     val demoEntries = DemoDataGenerator.generate90Days(today)
     val demoExps = DemoDataGenerator.generateDemoExperiments(today)
     val state = _uiState.value
-    repository.loadDemoEntries(
+    repository.activateDemoMode(
       entries = demoEntries,
       trackingModesToUpdate = DemoDataGenerator.trackingModesForDemo,
       demoExperiments = demoExps,
@@ -915,9 +1237,44 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
     reloadAll(keepDraft = false)
   }
 
-  fun clearAllEntries() {
+  fun exitDemoMode() {
+    if (!repository.isDemoMode) return
+    draftSaveJob?.cancel()
+    draftSaveJob = null
     val state = _uiState.value
+    repository.deactivateDemoMode(
+      delimiter = state.delimiter,
+      includeMetadata = state.includeMetadataInCsv,
+    )
+    reloadAll(keepDraft = false)
+  }
+
+  fun clearAllEntriesWithBackup(): ClearedJournalBackup? {
+    flushPendingDraft()
+    val state = _uiState.value
+    if (state.entriesByDate.isEmpty() && state.draftsByDate.isEmpty()) return null
+    val backup =
+      ClearedJournalBackup(
+        entries = state.entriesByDate.values.toList(),
+        drafts = state.draftsByDate,
+      )
     repository.clearAllEntries(state.delimiter, state.includeMetadataInCsv)
+    reloadAll(keepDraft = false)
+    return backup
+  }
+
+  fun clearAllEntries() {
+    clearAllEntriesWithBackup()
+  }
+
+  fun restoreClearedEntries(backup: ClearedJournalBackup) {
+    val state = _uiState.value
+    repository.restoreDailyEntries(
+      entries = backup.entries,
+      drafts = backup.drafts.values,
+      delimiter = state.delimiter,
+      includeMetadata = state.includeMetadataInCsv,
+    )
     reloadAll(keepDraft = false)
   }
 
@@ -927,6 +1284,7 @@ class JournalViewModel(application: Application) : AndroidViewModel(application)
   companion object {
     private const val PREFS_NAME = "journal_prefs"
     private const val KEY_ANTI_BIAS_ORDER = "anti_bias_order"
+    private const val KEY_AUTO_ADVANCE = "auto_advance_on_tap"
     private const val KEY_CSV_DELIMITER = "csv_delimiter"
     private const val KEY_CSV_INCLUDE_METADATA = "csv_include_metadata"
     private const val KEY_DECLINED_PASSIVE_CRITERIA = "declined_passive_criteria"

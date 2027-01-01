@@ -5,6 +5,7 @@ import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Intent
 import android.speech.RecognizerIntent
+import android.view.HapticFeedbackConstants
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -28,7 +29,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -37,11 +40,12 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,7 +54,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -63,6 +66,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,13 +76,18 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.journal.bienetre.data.PassiveCapabilitiesStatus
 import com.journal.bienetre.data.PassiveCollectorManager
@@ -86,6 +95,7 @@ import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionSmartDefaults
 import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DailyEntry
+import com.journal.bienetre.model.DailyFormFlowLogic
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.PassiveValueSuggestion
 import com.journal.bienetre.model.TimeDurationSmartDefault
@@ -98,9 +108,14 @@ import com.journal.bienetre.ui.theme.scoreSoftBackgroundColor
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val frenchDateFormatter =
   DateTimeFormatter.ofPattern("EEE d MMM yyyy", Locale.FRENCH)
+
+private val compactDateFormatter =
+  DateTimeFormatter.ofPattern("EEE d MMM", Locale.FRENCH)
 
 private val MicIcon: ImageVector by lazy {
   ImageVector.Builder(
@@ -136,6 +151,70 @@ private val MicIcon: ImageVector by lazy {
     .build()
 }
 
+private val SensorsTuneIcon: ImageVector by lazy {
+  ImageVector.Builder(
+    name = "SensorsTune",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f,
+  )
+    .apply {
+      path(fill = SolidColor(Color.Black)) {
+        // Top slider
+        moveTo(3f, 17f)
+        verticalLineTo(19f)
+        horizontalLineTo(9f)
+        verticalLineTo(17f)
+        horizontalLineTo(3f)
+        close()
+        moveTo(3f, 5f)
+        verticalLineTo(7f)
+        horizontalLineTo(13f)
+        verticalLineTo(5f)
+        horizontalLineTo(3f)
+        close()
+        moveTo(13f, 21f)
+        verticalLineTo(19f)
+        horizontalLineTo(21f)
+        verticalLineTo(17f)
+        horizontalLineTo(13f)
+        verticalLineTo(15f)
+        horizontalLineTo(11f)
+        verticalLineTo(21f)
+        horizontalLineTo(13f)
+        close()
+        moveTo(7f, 9f)
+        verticalLineTo(11f)
+        horizontalLineTo(3f)
+        verticalLineTo(13f)
+        horizontalLineTo(7f)
+        verticalLineTo(15f)
+        horizontalLineTo(9f)
+        verticalLineTo(9f)
+        horizontalLineTo(7f)
+        close()
+        moveTo(21f, 13f)
+        verticalLineTo(11f)
+        horizontalLineTo(11f)
+        verticalLineTo(13f)
+        horizontalLineTo(21f)
+        close()
+        moveTo(15f, 9f)
+        horizontalLineTo(17f)
+        verticalLineTo(7f)
+        horizontalLineTo(21f)
+        verticalLineTo(5f)
+        horizontalLineTo(17f)
+        verticalLineTo(3f)
+        horizontalLineTo(15f)
+        verticalLineTo(9f)
+        close()
+      }
+    }
+    .build()
+}
+
 @Composable
 fun DailyEntryScreen(
   uiState: JournalUiState,
@@ -146,6 +225,7 @@ fun DailyEntryScreen(
   onSetRawValue: (String, String) -> Unit,
   onClearValue: (String) -> Unit,
   onSetComment: (String) -> Unit,
+  onFlagMissingRequired: () -> Unit,
   onSaveEntry: () -> Unit,
   onStartEditing: () -> Unit,
   onCancelEditing: () -> Unit,
@@ -166,6 +246,10 @@ fun DailyEntryScreen(
 ) {
   var showDeleteConfirm by remember { mutableStateOf(false) }
   var showPassiveDialog by remember { mutableStateOf(false) }
+  var lastScrolledMissingId by remember(uiState.selectedDateIso) { mutableStateOf<String?>(null) }
+  val listState = rememberLazyListState()
+  val scope = rememberCoroutineScope()
+  val view = LocalView.current
   val textSuggestions = uiState.textSuggestionsByCriterion
 
   val smartDefaults =
@@ -233,7 +317,7 @@ fun DailyEntryScreen(
       title = { Text("Supprimer cette entrée ?") },
       text = {
         Text(
-          "Les données enregistrées pour le ${formatFrenchDate(uiState.selectedDate)} seront supprimées du journal et du CSV."
+          "Les données enregistrées pour le ${formatFrenchDate(uiState.selectedDate)} seront supprimées (annulable pendant 5 s)."
         )
       },
       confirmButton = {
@@ -252,68 +336,156 @@ fun DailyEntryScreen(
     )
   }
 
-  LazyColumn(
-    modifier = modifier.fillMaxSize().imePadding(),
-    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp),
-  ) {
-    item {
-      DateNavigatorCard(
-        selectedDate = uiState.selectedDate,
-        hasEntry = uiState.existingEntry != null,
-        onPreviousDay = onPreviousDay,
-        onNextDay = onNextDay,
-        onSelectDate = onSelectDate,
+  val activeSources =
+    remember(uiState.passiveCapabilities) {
+      listOfNotNull(
+        if (uiState.passiveCapabilities?.usageAccessGranted == true) "Écran" else null,
+        if ((uiState.passiveCapabilities?.healthConnectGrantedCount ?: 0) > 0) "Santé" else null,
+        uiState.passiveCapabilities?.weatherCity?.name,
       )
     }
+  val activeExp = uiState.activeExperimentForSelectedDate
+  val dayRescue =
+    if (uiState.selectedDate == LocalDate.now()) uiState.regressionReport?.dayRescueSimulation
+    else null
+  val hasAssistantChips =
+    (uiState.isFormVisible && activeSources.isNotEmpty()) ||
+      activeExp != null ||
+      (dayRescue != null && dayRescue.topActions.isNotEmpty())
+  val showAssistantItem = hasAssistantChips || uiState.pendingUntrackedPassiveProposal.isNotEmpty()
 
-    item {
-      val activeExp = uiState.activeExperimentForSelectedDate
-      val rescue =
-        if (uiState.selectedDate == LocalDate.now()) uiState.regressionReport?.dayRescueSimulation
-        else null
-      TodayAssistantCard(
-        selectedDate = uiState.selectedDate,
-        criteria = uiState.criteria,
-        isFormVisible = uiState.isFormVisible,
-        isSyncingPassive = uiState.isSyncingPassive,
-        passiveCapabilities = uiState.passiveCapabilities,
-        pendingUntrackedProposal = uiState.pendingUntrackedPassiveProposal,
-        activeExperiment = activeExp,
-        dayRescue = rescue,
-        onOpenPassiveDialog = { showPassiveDialog = true },
-        onQuickSyncPassive = onSyncPassiveSensors,
-        onAcceptUntrackedProposal = onAcceptUntrackedPassiveProposal,
-        onDeclineUntrackedProposal = onDeclineUntrackedPassiveProposal,
-        onApplyExperiment = onApplyExperimentToDraft,
-        onOpenRescueSimulator = onOpenRescueSimulator,
-      )
+  val totalRequired = uiState.requiredCriteria.size
+  val completedRequired = totalRequired - uiState.missingRequiredCount
+
+  val lazyItemKeys =
+    remember(
+      showAssistantItem,
+      uiState.isFormVisible,
+      uiState.existingEntry,
+      uiState.isEffectiveOrderRandomized,
+      uiState.requiredCriteria,
+      uiState.optionalCriteria,
+    ) {
+      buildList {
+        if (showAssistantItem) add("assistant_chips")
+        if (!uiState.isFormVisible && uiState.existingEntry != null) {
+          add("saved_summary")
+        } else if (uiState.requiredCriteria.isEmpty() && uiState.optionalCriteria.isEmpty()) {
+          add("empty_criteria")
+        } else {
+          if (uiState.isEffectiveOrderRandomized) add("anti_bias_badge")
+          if (uiState.requiredCriteria.isNotEmpty()) {
+            add("req_header")
+            uiState.requiredCriteria.forEach { add("crit_${it.id}") }
+          }
+          if (uiState.optionalCriteria.isNotEmpty()) {
+            add("opt_header")
+            uiState.optionalCriteria.forEach { add("crit_${it.id}") }
+          }
+          add("free_note")
+        }
+      }
     }
 
-    if (!uiState.isFormVisible && uiState.existingEntry != null) {
-      item {
-        SavedEntrySummaryCard(
-          entry = uiState.existingEntry!!,
-          criteria = uiState.criteria,
-          onEditClick = onStartEditing,
-          onDeleteClick = { showDeleteConfirm = true },
+  val scrollToCriterion: (String) -> Unit = { criterionId ->
+    val idx = lazyItemKeys.indexOf("crit_$criterionId")
+    if (idx >= 0) {
+      scope.launch { listState.animateScrollToItem(idx) }
+    }
+  }
+
+  val onDiscreteTap: (Criterion, String) -> Unit = { criterion, rawVal ->
+    val wasDifferent = uiState.draftValues[criterion.id] != rawVal
+    onToggleDiscreteValue(criterion.id, rawVal)
+    if (wasDifferent && uiState.autoAdvanceEnabled) {
+      val updatedValues = uiState.draftValues + (criterion.id to rawVal)
+      val nextId =
+        DailyFormFlowLogic.findNextEmptyCriterionId(
+          requiredCriteria = uiState.requiredCriteria,
+          optionalCriteria = uiState.optionalCriteria,
+          currentCriterionId = criterion.id,
+          updatedDraftValues = updatedValues,
         )
+      if (nextId != null) {
+        scope.launch {
+          delay(90L)
+          val idx = lazyItemKeys.indexOf("crit_$nextId")
+          if (idx >= 0) {
+            listState.animateScrollToItem(idx)
+          }
+        }
       }
-    } else {
-      item {
-        val totalRequired = uiState.requiredCriteria.size
-        val completedRequired = totalRequired - uiState.missingRequiredCount
-        ProgressSummaryCard(
-          completedRequired = completedRequired,
-          totalRequired = totalRequired,
-          optionalCount = uiState.optionalCriteria.size,
-          isEditingExisting = uiState.isEditingExisting,
-          onManageCriteria = onOpenCriteriaTab,
-        )
+    }
+  }
+
+  val hasFormItems = uiState.requiredCriteria.isNotEmpty() || uiState.optionalCriteria.isNotEmpty()
+
+  Column(modifier = modifier.fillMaxSize().imePadding()) {
+    CompactJournalHeader(
+      selectedDate = uiState.selectedDate,
+      hasEntry = uiState.existingEntry != null,
+      hasDraft = uiState.hasUnsavedDraft,
+      isFormVisible = uiState.isFormVisible,
+      completedRequired = completedRequired,
+      totalRequired = totalRequired,
+      showMissingErrorTint = uiState.showMissingRequiredErrors && uiState.missingRequiredCount > 0,
+      hasActiveSensors = activeSources.isNotEmpty(),
+      onPreviousDay = onPreviousDay,
+      onNextDay = onNextDay,
+      onSelectDate = onSelectDate,
+      onOpenPassiveDialog = { showPassiveDialog = true },
+      onProgressRingClick = {
+        onFlagMissingRequired()
+        val nextMissing =
+          DailyFormFlowLogic.findNextMissingRequiredCriterionId(
+            requiredCriteria = uiState.requiredCriteria,
+            draftValues = uiState.draftValues,
+            afterCriterionId = lastScrolledMissingId,
+          )
+        if (nextMissing != null) {
+          lastScrolledMissingId = nextMissing
+          scrollToCriterion(nextMissing)
+        }
+      },
+    )
+
+    LazyColumn(
+      state = listState,
+      modifier = Modifier.weight(1f).fillMaxWidth(),
+      contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      if (showAssistantItem) {
+        item(key = "assistant_chips") {
+          AssistantChipsSection(
+            selectedDate = uiState.selectedDate,
+            criteria = uiState.criteria,
+            isFormVisible = uiState.isFormVisible,
+            isSyncingPassive = uiState.isSyncingPassive,
+            hasActiveSources = activeSources.isNotEmpty(),
+            pendingUntrackedProposal = uiState.pendingUntrackedPassiveProposal,
+            activeExperiment = activeExp,
+            dayRescue = dayRescue,
+            onQuickSyncPassive = onSyncPassiveSensors,
+            onAcceptUntrackedProposal = onAcceptUntrackedPassiveProposal,
+            onDeclineUntrackedProposal = onDeclineUntrackedPassiveProposal,
+            onApplyExperiment = onApplyExperimentToDraft,
+            onOpenRescueSimulator = onOpenRescueSimulator,
+          )
+        }
       }
 
-      if (uiState.requiredCriteria.isEmpty() && uiState.optionalCriteria.isEmpty()) {
-        item {
+      if (!uiState.isFormVisible && uiState.existingEntry != null) {
+        item(key = "saved_summary") {
+          SavedEntrySummaryCard(
+            entry = uiState.existingEntry!!,
+            criteria = uiState.criteria,
+            onEditClick = onStartEditing,
+            onDeleteClick = { showDeleteConfirm = true },
+          )
+        }
+      } else if (!hasFormItems) {
+        item(key = "empty_criteria") {
           Card(
             colors =
               CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -338,113 +510,178 @@ fun DailyEntryScreen(
             }
           }
         }
-      }
-
-      if (uiState.requiredCriteria.isNotEmpty()) {
-        item {
-          SectionHeader(
-            title = "Critères nécessaires (${uiState.requiredCriteria.size})",
-            subtitle = "Obligatoires pour valider l'entrée du jour",
-          )
-        }
-        items(uiState.requiredCriteria, key = { "req_${it.id}" }) { criterion ->
-          CriterionInputCard(
-            criterion = criterion,
-            rawValue = uiState.draftValues[criterion.id],
-            isRequired = true,
-            passiveSourceBadge = uiState.passiveSourceBadgesForDraft[criterion.id],
-            passiveConflictSuggestion = uiState.passiveConflictSuggestionsForDraft[criterion.id],
-            smartDefault = smartDefaults[criterion.id],
-            textSuggestions = textSuggestions[criterion.id].orEmpty(),
-            onToggleDiscrete = { v -> onToggleDiscreteValue(criterion.id, v) },
-            onSetRawValue = { v -> onSetRawValue(criterion.id, v) },
-            onClearValue = { onClearValue(criterion.id) },
-            onAcceptPassiveConflict = { onAcceptPassiveConflict(criterion.id) },
-            onDismissPassiveConflict = { onDismissPassiveConflict(criterion.id) },
-          )
-        }
-      }
-
-      if (uiState.optionalCriteria.isNotEmpty()) {
-        item {
-          SectionHeader(
-            title = "Critères facultatifs (${uiState.optionalCriteria.size})",
-            subtitle = "Optionnel — laissez vide si non concerné",
-          )
-        }
-        items(uiState.optionalCriteria, key = { "opt_${it.id}" }) { criterion ->
-          CriterionInputCard(
-            criterion = criterion,
-            rawValue = uiState.draftValues[criterion.id],
-            isRequired = false,
-            passiveSourceBadge = uiState.passiveSourceBadgesForDraft[criterion.id],
-            passiveConflictSuggestion = uiState.passiveConflictSuggestionsForDraft[criterion.id],
-            smartDefault = smartDefaults[criterion.id],
-            textSuggestions = textSuggestions[criterion.id].orEmpty(),
-            onToggleDiscrete = { v -> onToggleDiscreteValue(criterion.id, v) },
-            onSetRawValue = { v -> onSetRawValue(criterion.id, v) },
-            onClearValue = { onClearValue(criterion.id) },
-            onAcceptPassiveConflict = { onAcceptPassiveConflict(criterion.id) },
-            onDismissPassiveConflict = { onDismissPassiveConflict(criterion.id) },
-          )
-        }
-      }
-
-      item {
-        OutlinedTextField(
-          value = uiState.draftComment,
-          onValueChange = onSetComment,
-          label = { Text("Note libre (facultatif)") },
-          placeholder = { Text("Contexte de la journée, événement marquant, ressenti...") },
-          keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-          trailingIcon = {
-            IconButton(
-              onClick = {
-                val intent =
-                  Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(
-                      RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                      RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
-                    )
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.FRENCH.toLanguageTag())
-                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Dicter votre note du jour")
-                  }
-                runCatching { speechLauncher.launch(intent) }.onFailure {
-                  onShowMessage("Dictée vocale indisponible sur cet appareil")
-                }
-              }
+      } else {
+        if (uiState.isEffectiveOrderRandomized) {
+          item(key = "anti_bias_badge") {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
             ) {
-              Icon(imageVector = MicIcon, contentDescription = "Dicter la note")
+              Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(999.dp),
+                modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable { onOpenCriteriaTab() },
+              ) {
+                Text(
+                  text = "ordre du jour aléatoire",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSecondaryContainer,
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                )
+              }
+              Text(
+                text = "Critères",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
+                modifier =
+                  Modifier.clip(RoundedCornerShape(8.dp))
+                    .clickable { onOpenCriteriaTab() }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+              )
             }
-          },
-          minLines = 2,
-          maxLines = 4,
-          modifier = Modifier.fillMaxWidth(),
-        )
+          }
+        }
+
+        if (uiState.requiredCriteria.isNotEmpty()) {
+          item(key = "req_header") {
+            SectionHeader(
+              title = "Nécessaires (${uiState.requiredCriteria.size})",
+              showCriteriaLink = !uiState.isEffectiveOrderRandomized,
+              onOpenCriteriaTab = onOpenCriteriaTab,
+            )
+          }
+          items(uiState.requiredCriteria, key = { "crit_${it.id}" }) { criterion ->
+            CriterionInputCard(
+              criterion = criterion,
+              rawValue = uiState.draftValues[criterion.id],
+              isRequired = true,
+              showMissingError = uiState.showMissingRequiredErrors,
+              passiveSourceBadge = uiState.passiveSourceBadgesForDraft[criterion.id],
+              passiveConflictSuggestion = uiState.passiveConflictSuggestionsForDraft[criterion.id],
+              smartDefault = smartDefaults[criterion.id],
+              textSuggestions = textSuggestions[criterion.id].orEmpty(),
+              onToggleDiscrete = { v -> onDiscreteTap(criterion, v) },
+              onSetRawValue = { v -> onSetRawValue(criterion.id, v) },
+              onClearValue = { onClearValue(criterion.id) },
+              onAcceptPassiveConflict = { onAcceptPassiveConflict(criterion.id) },
+              onDismissPassiveConflict = { onDismissPassiveConflict(criterion.id) },
+            )
+          }
+        }
+
+        if (uiState.optionalCriteria.isNotEmpty()) {
+          item(key = "opt_header") {
+            SectionHeader(
+              title = "Facultatifs (${uiState.optionalCriteria.size})",
+              showCriteriaLink =
+                uiState.requiredCriteria.isEmpty() && !uiState.isEffectiveOrderRandomized,
+              onOpenCriteriaTab = onOpenCriteriaTab,
+            )
+          }
+          items(uiState.optionalCriteria, key = { "crit_${it.id}" }) { criterion ->
+            CriterionInputCard(
+              criterion = criterion,
+              rawValue = uiState.draftValues[criterion.id],
+              isRequired = false,
+              showMissingError = false,
+              passiveSourceBadge = uiState.passiveSourceBadgesForDraft[criterion.id],
+              passiveConflictSuggestion = uiState.passiveConflictSuggestionsForDraft[criterion.id],
+              smartDefault = smartDefaults[criterion.id],
+              textSuggestions = textSuggestions[criterion.id].orEmpty(),
+              onToggleDiscrete = { v -> onDiscreteTap(criterion, v) },
+              onSetRawValue = { v -> onSetRawValue(criterion.id, v) },
+              onClearValue = { onClearValue(criterion.id) },
+              onAcceptPassiveConflict = { onAcceptPassiveConflict(criterion.id) },
+              onDismissPassiveConflict = { onDismissPassiveConflict(criterion.id) },
+            )
+          }
+        }
+
+        item(key = "free_note") {
+          OutlinedTextField(
+            value = uiState.draftComment,
+            onValueChange = onSetComment,
+            label = { Text("Note libre (facultatif)") },
+            placeholder = { Text("Contexte de la journée, événement marquant, ressenti...") },
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+            trailingIcon = {
+              IconButton(
+                onClick = {
+                  val intent =
+                    Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                      )
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.FRENCH.toLanguageTag())
+                      putExtra(RecognizerIntent.EXTRA_PROMPT, "Dicter votre note du jour")
+                    }
+                  runCatching { speechLauncher.launch(intent) }.onFailure {
+                    onShowMessage("Dictée vocale indisponible sur cet appareil")
+                  }
+                }
+              ) {
+                Icon(imageVector = MicIcon, contentDescription = "Dicter la note")
+              }
+            },
+            minLines = 2,
+            maxLines = 4,
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
       }
 
-      item {
-        SaveEntryActions(
-          canSave = uiState.canSaveCurrentEntry,
-          missingRequiredCount = uiState.missingRequiredCount,
-          isEditingExisting = uiState.isEditingExisting,
-          onSave = onSaveEntry,
-          onCancelEditing = onCancelEditing,
-        )
-      }
+      item(key = "bottom_spacer") { Spacer(modifier = Modifier.height(6.dp)) }
     }
 
-    item { Spacer(modifier = Modifier.height(12.dp)) }
+    if (uiState.isFormVisible && hasFormItems) {
+      BottomSaveBar(
+        canSave = uiState.canSaveCurrentEntry,
+        completedRequired = completedRequired,
+        totalRequired = totalRequired,
+        isEditingExisting = uiState.isEditingExisting,
+        onSaveClick = {
+          if (uiState.canSaveCurrentEntry) {
+            onSaveEntry()
+          } else {
+            onFlagMissingRequired()
+            if (!view.performHapticFeedback(HapticFeedbackConstants.REJECT)) {
+              view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            }
+            val firstMissing =
+              DailyFormFlowLogic.findNextMissingRequiredCriterionId(
+                requiredCriteria = uiState.requiredCriteria,
+                draftValues = uiState.draftValues,
+              )
+            if (firstMissing != null) {
+              lastScrolledMissingId = firstMissing
+              scrollToCriterion(firstMissing)
+            }
+          }
+        },
+        onCancelEditing = onCancelEditing,
+      )
+    }
   }
 }
 
 @Composable
-private fun DateNavigatorCard(
+private fun CompactJournalHeader(
   selectedDate: LocalDate,
   hasEntry: Boolean,
+  hasDraft: Boolean,
+  isFormVisible: Boolean,
+  completedRequired: Int,
+  totalRequired: Int,
+  showMissingErrorTint: Boolean,
+  hasActiveSensors: Boolean,
   onPreviousDay: () -> Unit,
   onNextDay: () -> Unit,
   onSelectDate: (LocalDate) -> Unit,
+  onOpenPassiveDialog: () -> Unit,
+  onProgressRingClick: () -> Unit,
 ) {
   val context = LocalContext.current
   val today = LocalDate.now()
@@ -467,53 +704,70 @@ private fun DateNavigatorCard(
       }
   }
 
-  Card(
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  val compactDateLabel =
+    remember(selectedDate) {
+      val base = selectedDate.format(compactDateFormatter)
+      when {
+        selectedDate == today -> "Aujourd'hui · $base"
+        selectedDate == today.minusDays(1) -> "Hier · $base"
+        selectedDate.year != today.year -> formatFrenchDate(selectedDate)
+        else ->
+          base.replaceFirstChar {
+            if (it.isLowerCase()) it.titlecase(Locale.FRENCH) else it.toString()
+          }
+      }
+    }
+
+  Surface(
+    color = MaterialTheme.colorScheme.surface,
     modifier = Modifier.fillMaxWidth(),
   ) {
-    Row(
-      modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-      IconButton(onClick = onPreviousDay) {
-        Icon(
-          imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
-          contentDescription = "Jour précédent",
-        )
-      }
-
-      Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier =
-          Modifier.weight(1f)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable { openDatePicker() }
-            .padding(vertical = 4.dp, horizontal = 8.dp),
+    Column {
+      Row(
+        modifier = Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        IconButton(onClick = onPreviousDay, modifier = Modifier.size(40.dp)) {
           Icon(
-            imageVector = Icons.Filled.DateRange,
-            contentDescription = "Choisir une date",
-            modifier = Modifier.size(16.dp),
-            tint = MaterialTheme.colorScheme.primary,
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+            contentDescription = "Jour précédent",
           )
+        }
+
+        Row(
+          modifier =
+            Modifier.weight(1f)
+              .clip(RoundedCornerShape(10.dp))
+              .clickable { openDatePicker() }
+              .padding(horizontal = 6.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.Center,
+        ) {
           Text(
-            text =
-              when {
-                isToday -> "Aujourd'hui"
-                selectedDate == today.minusDays(1) -> "Hier"
-                else -> "Journée sélectionnée"
-              },
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary,
-            fontWeight = FontWeight.SemiBold,
+            text = compactDateLabel,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
           )
-          if (hasEntry) {
+          if (hasDraft) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Surface(
+              color = MaterialTheme.colorScheme.tertiaryContainer,
+              shape = RoundedCornerShape(999.dp),
+            ) {
+              Text(
+                text = "Brouillon",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+              )
+            }
+          } else if (!isFormVisible && hasEntry) {
+            Spacer(modifier = Modifier.width(6.dp))
             Surface(
               color = MaterialTheme.colorScheme.primaryContainer,
               shape = RoundedCornerShape(999.dp),
@@ -521,105 +775,171 @@ private fun DateNavigatorCard(
               Text(
                 text = "Rempli",
                 style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
               )
             }
           }
         }
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-          text = formatFrenchDate(selectedDate),
-          style = MaterialTheme.typography.titleMedium,
-          fontWeight = FontWeight.Bold,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
 
-      IconButton(onClick = onNextDay, enabled = !isFutureBlocked) {
-        Icon(
-          imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-          contentDescription = "Jour suivant",
-        )
+        IconButton(
+          onClick = onNextDay,
+          enabled = !isFutureBlocked,
+          modifier = Modifier.size(40.dp),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = "Jour suivant",
+          )
+        }
+
+        IconButton(onClick = onOpenPassiveDialog, modifier = Modifier.size(38.dp)) {
+          Icon(
+            imageVector = SensorsTuneIcon,
+            contentDescription = "Données automatiques",
+            tint =
+              if (hasActiveSensors) MaterialTheme.colorScheme.primary
+              else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+          )
+        }
+
+        if (isFormVisible && totalRequired > 0) {
+          val progress = completedRequired.toFloat() / totalRequired.toFloat()
+          val ringColor =
+            if (showMissingErrorTint) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.primary
+          Box(
+            modifier =
+              Modifier.padding(end = 6.dp)
+                .size(40.dp)
+                .clip(CircleShape)
+                .semantics {
+                  contentDescription =
+                    "Progression $completedRequired sur $totalRequired critères nécessaires"
+                }
+                .clickable { onProgressRingClick() },
+            contentAlignment = Alignment.Center,
+          ) {
+            CircularProgressIndicator(
+              progress = { progress },
+              strokeWidth = 3.dp,
+              color = ringColor,
+              trackColor = MaterialTheme.colorScheme.surfaceVariant,
+              modifier = Modifier.fillMaxSize(),
+            )
+            Text(
+              text = "$completedRequired/$totalRequired",
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Bold,
+              color = ringColor,
+              maxLines = 1,
+            )
+          }
+        }
       }
+      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
     }
   }
 }
 
 @Composable
-private fun ProgressSummaryCard(
-  completedRequired: Int,
-  totalRequired: Int,
-  optionalCount: Int,
-  isEditingExisting: Boolean,
-  onManageCriteria: () -> Unit,
+private fun SectionHeader(
+  title: String,
+  showCriteriaLink: Boolean,
+  onOpenCriteriaTab: () -> Unit,
 ) {
-  val progress = if (totalRequired == 0) 1f else completedRequired.toFloat() / totalRequired
-  Card(
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-    modifier = Modifier.fillMaxWidth(),
+  Row(
+    modifier = Modifier.fillMaxWidth().padding(top = 2.dp, start = 2.dp, end = 2.dp),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
   ) {
-    Column(
-      modifier = Modifier.padding(16.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Text(
-          text = if (isEditingExisting) "Modifier ma journée" else "Ma journée",
-          style = MaterialTheme.typography.titleSmall,
-          fontWeight = FontWeight.Bold,
-          color = MaterialTheme.colorScheme.onPrimaryContainer,
-        )
-        Text(
-          text = "Critères",
-          style = MaterialTheme.typography.labelLarge,
-          color = MaterialTheme.colorScheme.primary,
-          fontWeight = FontWeight.SemiBold,
-          modifier =
-            Modifier.clip(RoundedCornerShape(8.dp))
-              .clickable { onManageCriteria() }
-              .padding(horizontal = 8.dp, vertical = 4.dp),
-        )
-      }
-
-      Text(
-        text =
-          if (totalRequired > 0)
-            "$completedRequired / $totalRequired critères nécessaires complétés · $optionalCount facultatif(s)"
-          else "Aucun critère nécessaire · $optionalCount critère(s) facultatif(s)",
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onPrimaryContainer,
-      )
-
-      if (totalRequired > 0) {
-        LinearProgressIndicator(
-          progress = { progress },
-          modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(999.dp)),
-        )
-      }
-    }
-  }
-}
-
-@Composable
-private fun SectionHeader(title: String, subtitle: String) {
-  Column(modifier = Modifier.padding(top = 4.dp)) {
     Text(
       text = title,
-      style = MaterialTheme.typography.titleMedium,
+      style = MaterialTheme.typography.labelLarge,
       fontWeight = FontWeight.Bold,
-      color = MaterialTheme.colorScheme.onBackground,
-    )
-    Text(
-      text = subtitle,
-      style = MaterialTheme.typography.bodySmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+    if (showCriteriaLink) {
+      Text(
+        text = "Critères",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+        fontWeight = FontWeight.SemiBold,
+        modifier =
+          Modifier.clip(RoundedCornerShape(8.dp))
+            .clickable { onOpenCriteriaTab() }
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun BottomSaveBar(
+  canSave: Boolean,
+  completedRequired: Int,
+  totalRequired: Int,
+  isEditingExisting: Boolean,
+  onSaveClick: () -> Unit,
+  onCancelEditing: () -> Unit,
+) {
+  val actionText =
+    when {
+      isEditingExisting && totalRequired > 0 ->
+        "Mettre à jour · $completedRequired/$totalRequired"
+      isEditingExisting -> "Mettre à jour"
+      totalRequired > 0 -> "Enregistrer · $completedRequired/$totalRequired"
+      else -> "Enregistrer"
+    }
+
+  Surface(
+    color = MaterialTheme.colorScheme.surface,
+    tonalElevation = 2.dp,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column {
+      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (isEditingExisting) {
+          OutlinedButton(
+            onClick = onCancelEditing,
+            modifier = Modifier.height(48.dp),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp),
+          ) {
+            Text("Annuler")
+          }
+        }
+        Button(
+          onClick = onSaveClick,
+          enabled = true,
+          colors =
+            if (canSave) ButtonDefaults.buttonColors()
+            else
+              ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+              ),
+          modifier = Modifier.weight(1f).height(48.dp),
+          shape = RoundedCornerShape(12.dp),
+        ) {
+          Icon(imageVector = Icons.Filled.Check, contentDescription = null)
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = actionText,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+      }
+    }
   }
 }
 
@@ -629,6 +949,7 @@ private fun CriterionInputCard(
   criterion: Criterion,
   rawValue: String?,
   isRequired: Boolean,
+  showMissingError: Boolean,
   passiveSourceBadge: String? = null,
   passiveConflictSuggestion: PassiveValueSuggestion? = null,
   smartDefault: TimeDurationSmartDefault? = null,
@@ -641,8 +962,10 @@ private fun CriterionInputCard(
 ) {
   val isValidFilled =
     rawValue != null && ValueFormatters.isValidValue(criterion.valueType, rawValue)
+  val isMissingFlagged = isRequired && !isValidFilled && showMissingError
   val borderColor =
     when {
+      isMissingFlagged -> MaterialTheme.colorScheme.error
       !isValidFilled -> MaterialTheme.colorScheme.outlineVariant
       criterion.valueType == CriterionValueType.SCALE_5 ->
         scoreContainerColor(rawValue.toIntOrNull() ?: 5)
@@ -651,147 +974,164 @@ private fun CriterionInputCard(
 
   Card(
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    border = BorderStroke(width = if (isValidFilled) 1.5.dp else 1.dp, color = borderColor),
+    border =
+      BorderStroke(
+        width = if (isValidFilled || isMissingFlagged) 1.5.dp else 1.dp,
+        color = borderColor,
+      ),
     modifier = Modifier.fillMaxWidth(),
   ) {
     Column(
-      modifier = Modifier.padding(14.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = criterion.label,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-          )
-          Text(
-            text = "${criterion.category} · ${criterion.valueType.shortBadgeFr}",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        if (passiveSourceBadge != null) {
-          Surface(
-            color = MaterialTheme.colorScheme.primaryContainer,
-            shape = RoundedCornerShape(999.dp),
-          ) {
+        val dotColor =
+          if (isMissingFlagged) MaterialTheme.colorScheme.error
+          else MaterialTheme.colorScheme.primary
+        Text(
+          text =
+            buildAnnotatedString {
+              append(criterion.label)
+              if (isRequired) {
+                withStyle(SpanStyle(color = dotColor, fontWeight = FontWeight.Bold)) {
+                  append(" •")
+                }
+              }
+            },
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          if (isMissingFlagged) {
             Text(
-              text = "Auto · $passiveSourceBadge",
+              text = "À remplir",
               style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onPrimaryContainer,
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colorScheme.error,
             )
           }
-          Spacer(modifier = Modifier.width(6.dp))
-        }
-        if (
-          isValidFilled &&
-            (criterion.valueType == CriterionValueType.SCALE_5 ||
-              criterion.valueType == CriterionValueType.BOOLEAN)
-        ) {
-          IconButton(
-            onClick = onClearValue,
-            modifier = Modifier.size(28.dp),
+          if (passiveSourceBadge != null) {
+            Surface(
+              color = MaterialTheme.colorScheme.primaryContainer,
+              shape = RoundedCornerShape(999.dp),
+            ) {
+              Text(
+                text = "Auto · $passiveSourceBadge",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+              )
+            }
+          }
+          if (
+            isValidFilled &&
+              (criterion.valueType == CriterionValueType.SCALE_5 ||
+                criterion.valueType == CriterionValueType.BOOLEAN)
           ) {
-            Icon(
-              imageVector = Icons.Filled.Close,
-              contentDescription = "Effacer ${criterion.label}",
-              modifier = Modifier.size(16.dp),
-              tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            IconButton(
+              onClick = onClearValue,
+              modifier = Modifier.size(24.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "Effacer ${criterion.label}",
+                modifier = Modifier.size(15.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
           }
-          Spacer(modifier = Modifier.width(4.dp))
-        }
-        Surface(
-          color =
-            if (isRequired) MaterialTheme.colorScheme.secondaryContainer
-            else MaterialTheme.colorScheme.surfaceVariant,
-          shape = RoundedCornerShape(999.dp),
-        ) {
-          Text(
-            text = if (isRequired) "Nécessaire" else "Facultatif",
-            style = MaterialTheme.typography.labelSmall,
-            color =
-              if (isRequired) MaterialTheme.colorScheme.onSecondaryContainer
-              else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-          )
         }
       }
 
       when (criterion.valueType) {
         CriterionValueType.SCALE_5 -> {
           val selectedScore = rawValue?.toIntOrNull()
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            for (value in 1..5) {
-              val isSelected = selectedScore == value
-              val bgColor =
-                if (isSelected) scoreContainerColor(value)
-                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-              val textColor =
-                if (isSelected) scoreOnContainerColor(value)
-                else MaterialTheme.colorScheme.onSurface
+          Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              for (value in 1..5) {
+                val isSelected = selectedScore == value
+                val bgColor =
+                  if (isSelected) scoreContainerColor(value)
+                  else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                val textColor =
+                  if (isSelected) scoreOnContainerColor(value)
+                  else MaterialTheme.colorScheme.onSurface
 
-              Surface(
-                color = bgColor,
-                shape = RoundedCornerShape(12.dp),
-                border =
-                  if (isSelected) null
-                  else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier =
-                  Modifier.weight(1f)
-                    .height(48.dp)
-                    .semantics {
-                      contentDescription = "${criterion.label} note $value sur 5"
-                      selected = isSelected
-                    }
-                    .clip(RoundedCornerShape(12.dp))
-                    .combinedClickable(
-                      onClick = { onToggleDiscrete(value.toString()) },
-                      onLongClick = { if (isSelected) onClearValue() },
-                    ),
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Text(
-                    text = value.toString(),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                    color = textColor,
-                  )
+                Surface(
+                  color = bgColor,
+                  shape = RoundedCornerShape(10.dp),
+                  border =
+                    if (isSelected) null
+                    else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                  modifier =
+                    Modifier.weight(1f)
+                      .height(44.dp)
+                      .semantics {
+                        contentDescription = "${criterion.label} note $value sur 5"
+                        selected = isSelected
+                      }
+                      .clip(RoundedCornerShape(10.dp))
+                      .combinedClickable(
+                        onClick = { onToggleDiscrete(value.toString()) },
+                        onLongClick = { if (isSelected) onClearValue() },
+                      ),
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Text(
+                      text = value.toString(),
+                      style = MaterialTheme.typography.titleMedium,
+                      fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                      color = textColor,
+                    )
+                  }
                 }
               }
             }
-          }
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Text(
-              text = "1 : ${criterion.lowLabel}",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-              text = "5 : ${criterion.highLabel}",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text(
+                text = criterion.lowLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                text = criterion.highLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(1f),
+              )
+            }
           }
         }
 
         CriterionValueType.BOOLEAN -> {
           Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             val options = listOf("0" to "Non", "1" to "Oui")
             options.forEach { (code, textLabel) ->
@@ -808,18 +1148,18 @@ private fun CriterionInputCard(
 
               Surface(
                 color = bgColor,
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(10.dp),
                 border =
                   if (isSelected) null
                   else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier =
                   Modifier.weight(1f)
-                    .height(48.dp)
+                    .height(44.dp)
                     .semantics {
                       contentDescription = "${criterion.label} : $textLabel"
                       selected = isSelected
                     }
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .combinedClickable(
                       onClick = { onToggleDiscrete(code) },
                       onLongClick = { if (isSelected) onClearValue() },
@@ -917,6 +1257,109 @@ private fun CriterionInputCard(
 }
 
 @Composable
+private fun AssistantChipsSection(
+  selectedDate: LocalDate,
+  criteria: List<Criterion>,
+  isFormVisible: Boolean,
+  isSyncingPassive: Boolean,
+  hasActiveSources: Boolean,
+  pendingUntrackedProposal: Map<String, PassiveValueSuggestion>,
+  activeExperiment: Pair<NOf1Experiment, Char>?,
+  dayRescue: com.journal.bienetre.analytics.DayRescueSimulation?,
+  onQuickSyncPassive: () -> Unit,
+  onAcceptUntrackedProposal: () -> Unit,
+  onDeclineUntrackedProposal: () -> Unit,
+  onApplyExperiment: (String) -> Unit,
+  onOpenRescueSimulator: () -> Unit,
+) {
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    if ((isFormVisible && hasActiveSources) || activeExperiment != null || (dayRescue != null && dayRescue.topActions.isNotEmpty())) {
+      LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (isFormVisible && hasActiveSources) {
+          item(key = "chip_sync") {
+            AssistChip(
+              onClick = { if (!isSyncingPassive) onQuickSyncPassive() },
+              enabled = !isSyncingPassive,
+              label = {
+                if (isSyncingPassive) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  ) {
+                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
+                    Text("Sync...")
+                  }
+                } else {
+                  Text("Auto-remplir")
+                }
+              },
+            )
+          }
+        }
+
+        if (activeExperiment != null) {
+          item(key = "chip_exp") {
+            val (exp, assign) = activeExperiment
+            val dayIdx = exp.dayIndexForDate(selectedDate) ?: 1
+            val actionText = if (assign == 'B') exp.interventionLabelB else exp.controlLabelA
+            FilterChip(
+              selected = false,
+              onClick = { onApplyExperiment(exp.id) },
+              label = {
+                Text(
+                  text = "Défi ($dayIdx/${exp.durationDays}) : $actionText",
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              },
+            )
+          }
+        }
+
+        if (dayRescue != null && dayRescue.topActions.isNotEmpty()) {
+          item(key = "chip_rescue") {
+            AssistChip(
+              onClick = onOpenRescueSimulator,
+              label = {
+                Text("Sauver ma journée : ${dayRescue.baselineDisplay} → ${dayRescue.simulatedDisplay}")
+              },
+            )
+          }
+        }
+      }
+    }
+
+    if (pendingUntrackedProposal.isNotEmpty()) {
+      val criteriaById = remember(criteria) { criteria.associateBy { it.id } }
+      val labels =
+        pendingUntrackedProposal.keys.mapNotNull { criteriaById[it]?.label }.ifEmpty {
+          pendingUntrackedProposal.keys.toList()
+        }
+      Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+        shape = RoundedCornerShape(10.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text(
+            text = "Suivre aussi : ${labels.joinToString(", ")} ?",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.weight(1f),
+          )
+          TextButton(onClick = onAcceptUntrackedProposal) { Text("Oui") }
+          TextButton(onClick = onDeclineUntrackedProposal) { Text("Non") }
+        }
+      }
+    }
+  }
+}
+
+@Composable
 private fun TimeOfDayInputRow(
   criterion: Criterion,
   rawValue: String?,
@@ -945,7 +1388,7 @@ private fun TimeOfDayInputRow(
     ).show()
   }
 
-  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -953,8 +1396,8 @@ private fun TimeOfDayInputRow(
     ) {
       FilledTonalButton(
         onClick = openPicker,
-        modifier = Modifier.weight(1f).height(48.dp),
-        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.weight(1f).height(44.dp),
+        shape = RoundedCornerShape(10.dp),
       ) {
         Text(
           text =
@@ -971,7 +1414,7 @@ private fun TimeOfDayInputRow(
             val next = ((currentMinutes - 15) % 1440 + 1440) % 1440
             onSetRawValue(ValueFormatters.minutesToHhMm(next))
           },
-          modifier = Modifier.height(48.dp),
+          modifier = Modifier.height(44.dp),
           contentPadding = PaddingValues(horizontal = 10.dp),
         ) {
           Text("-15m")
@@ -981,12 +1424,12 @@ private fun TimeOfDayInputRow(
             val next = (currentMinutes + 15) % 1440
             onSetRawValue(ValueFormatters.minutesToHhMm(next))
           },
-          modifier = Modifier.height(48.dp),
+          modifier = Modifier.height(44.dp),
           contentPadding = PaddingValues(horizontal = 10.dp),
         ) {
           Text("+15m")
         }
-        IconButton(onClick = onClearValue) {
+        IconButton(onClick = onClearValue, modifier = Modifier.size(36.dp)) {
           Icon(imageVector = Icons.Filled.Close, contentDescription = "Effacer l'heure")
         }
       }
@@ -996,7 +1439,8 @@ private fun TimeOfDayInputRow(
       val refMinutes = smartDefault.yesterdayMinutes ?: smartDefault.defaultMinutes
       val primaryChipLabel =
         when {
-          smartDefault.yesterdayMinutes != null -> "Comme hier (${formatClock(smartDefault.yesterdayMinutes)})"
+          smartDefault.yesterdayMinutes != null ->
+            "Comme hier (${formatClock(smartDefault.yesterdayMinutes)})"
           smartDefault.hasHistory -> "Habituel (${formatClock(smartDefault.defaultMinutes)})"
           else -> formatClock(smartDefault.defaultMinutes)
         }
@@ -1177,8 +1621,8 @@ private fun DurationInputRow(
   ) {
     FilledTonalButton(
       onClick = { showDurationDialog = true },
-      modifier = Modifier.weight(1f).height(48.dp),
-      shape = RoundedCornerShape(12.dp),
+      modifier = Modifier.weight(1f).height(44.dp),
+      shape = RoundedCornerShape(10.dp),
     ) {
       Text(
         text =
@@ -1195,7 +1639,7 @@ private fun DurationInputRow(
           val next = (currentMinutes - 15).coerceAtLeast(0)
           onSetRawValue(ValueFormatters.minutesToHhMm(next))
         },
-        modifier = Modifier.height(48.dp),
+        modifier = Modifier.height(44.dp),
         contentPadding = PaddingValues(horizontal = 10.dp),
       ) {
         Text("-15m")
@@ -1205,12 +1649,12 @@ private fun DurationInputRow(
           val next = (currentMinutes + 15).coerceAtMost(1440)
           onSetRawValue(ValueFormatters.minutesToHhMm(next))
         },
-        modifier = Modifier.height(48.dp),
+        modifier = Modifier.height(44.dp),
         contentPadding = PaddingValues(horizontal = 10.dp),
       ) {
         Text("+15m")
       }
-      IconButton(onClick = onClearValue) {
+      IconButton(onClick = onClearValue, modifier = Modifier.size(36.dp)) {
         Icon(imageVector = Icons.Filled.Close, contentDescription = "Effacer la durée")
       }
     }
@@ -1250,9 +1694,11 @@ private fun NumberInputRow(
       onClick = {
         val current = rawValue.replace(',', '.').toDoubleOrNull() ?: 0.0
         val next = (current - 1.0).coerceAtLeast(0.0)
-        onSetRawValue(if (next == next.toLong().toDouble()) next.toLong().toString() else next.toString())
+        onSetRawValue(
+          if (next == next.toLong().toDouble()) next.toLong().toString() else next.toString()
+        )
       },
-      modifier = Modifier.height(48.dp),
+      modifier = Modifier.height(44.dp),
       contentPadding = PaddingValues(horizontal = 12.dp),
     ) {
       Text("-1")
@@ -1262,16 +1708,18 @@ private fun NumberInputRow(
       onClick = {
         val current = rawValue.replace(',', '.').toDoubleOrNull() ?: 0.0
         val next = current + 1.0
-        onSetRawValue(if (next == next.toLong().toDouble()) next.toLong().toString() else next.toString())
+        onSetRawValue(
+          if (next == next.toLong().toDouble()) next.toLong().toString() else next.toString()
+        )
       },
-      modifier = Modifier.height(48.dp),
+      modifier = Modifier.height(44.dp),
       contentPadding = PaddingValues(horizontal = 12.dp),
     ) {
       Text("+1")
     }
 
     if (rawValue.isNotEmpty()) {
-      IconButton(onClick = onClearValue) {
+      IconButton(onClick = onClearValue, modifier = Modifier.size(36.dp)) {
         Icon(imageVector = Icons.Filled.Close, contentDescription = "Effacer")
       }
     }
@@ -1286,7 +1734,7 @@ private fun TextInputBlock(
   onSetRawValue: (String) -> Unit,
   onClearValue: () -> Unit,
 ) {
-  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
     OutlinedTextField(
       value = rawValue,
       onValueChange = onSetRawValue,
@@ -1310,56 +1758,6 @@ private fun TextInputBlock(
             label = { Text(suggestion) },
           )
         }
-      }
-    }
-  }
-}
-
-@Composable
-private fun SaveEntryActions(
-  canSave: Boolean,
-  missingRequiredCount: Int,
-  isEditingExisting: Boolean,
-  onSave: () -> Unit,
-  onCancelEditing: () -> Unit,
-) {
-  Column(
-    modifier = Modifier.fillMaxWidth(),
-    verticalArrangement = Arrangement.spacedBy(8.dp),
-  ) {
-    if (!canSave) {
-      Text(
-        text =
-          "Complétez encore $missingRequiredCount critère(s) nécessaire(s) pour enregistrer la journée.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.error,
-        fontWeight = FontWeight.Medium,
-      )
-    }
-
-    Button(
-      onClick = onSave,
-      enabled = canSave,
-      modifier = Modifier.fillMaxWidth().height(52.dp),
-      shape = RoundedCornerShape(14.dp),
-    ) {
-      Icon(imageVector = Icons.Filled.Check, contentDescription = null)
-      Spacer(modifier = Modifier.width(8.dp))
-      Text(
-        text =
-          if (isEditingExisting) "Mettre à jour l'entrée" else "Enregistrer la journée",
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.Bold,
-      )
-    }
-
-    if (isEditingExisting) {
-      OutlinedButton(
-        onClick = onCancelEditing,
-        modifier = Modifier.fillMaxWidth().height(48.dp),
-        shape = RoundedCornerShape(14.dp),
-      ) {
-        Text("Annuler les modifications")
       }
     }
   }
@@ -1521,196 +1919,6 @@ private fun SavedEntrySummaryCard(
             contentDescription = "Supprimer l'entrée",
             tint = MaterialTheme.colorScheme.error,
           )
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun TodayAssistantCard(
-  selectedDate: LocalDate,
-  criteria: List<Criterion>,
-  isFormVisible: Boolean,
-  isSyncingPassive: Boolean,
-  passiveCapabilities: PassiveCapabilitiesStatus?,
-  pendingUntrackedProposal: Map<String, PassiveValueSuggestion>,
-  activeExperiment: Pair<NOf1Experiment, Char>?,
-  dayRescue: com.journal.bienetre.analytics.DayRescueSimulation?,
-  onOpenPassiveDialog: () -> Unit,
-  onQuickSyncPassive: () -> Unit,
-  onAcceptUntrackedProposal: () -> Unit,
-  onDeclineUntrackedProposal: () -> Unit,
-  onApplyExperiment: (String) -> Unit,
-  onOpenRescueSimulator: () -> Unit,
-) {
-  val activeSources =
-    listOfNotNull(
-      if (passiveCapabilities?.usageAccessGranted == true) "Écran" else null,
-      if ((passiveCapabilities?.healthConnectGrantedCount ?: 0) > 0) "Santé" else null,
-      passiveCapabilities?.weatherCity?.name,
-    )
-
-  Card(
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-    modifier = Modifier.fillMaxWidth(),
-  ) {
-    Column(
-      modifier = Modifier.padding(14.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = "Données automatiques",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.Bold,
-          )
-          Text(
-            text =
-              if (activeSources.isEmpty()) "Capteurs, temps d'écran & météo"
-              else "Sources actives : ${activeSources.joinToString(" · ")}",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          if (isFormVisible && activeSources.isNotEmpty()) {
-            FilledTonalButton(
-              onClick = onQuickSyncPassive,
-              enabled = !isSyncingPassive,
-              contentPadding = PaddingValues(horizontal = 10.dp),
-              modifier = Modifier.height(36.dp),
-            ) {
-              if (isSyncingPassive) {
-                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-              } else {
-                Text("Auto-remplir", style = MaterialTheme.typography.labelMedium)
-              }
-            }
-          }
-          OutlinedButton(
-            onClick = onOpenPassiveDialog,
-            contentPadding = PaddingValues(horizontal = 10.dp),
-            modifier = Modifier.height(36.dp),
-          ) {
-            Text("Capteurs & Météo", style = MaterialTheme.typography.labelMedium)
-          }
-        }
-      }
-
-      if (pendingUntrackedProposal.isNotEmpty()) {
-        val criteriaById = remember(criteria) { criteria.associateBy { it.id } }
-        val labels =
-          pendingUntrackedProposal.keys.mapNotNull { criteriaById[it]?.label }.ifEmpty {
-            pendingUntrackedProposal.keys.toList()
-          }
-        Surface(
-          color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-          shape = RoundedCornerShape(10.dp),
-        ) {
-          Column(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            Text(
-              text = "Suivre aussi : ${labels.joinToString(", ")} ?",
-              style = MaterialTheme.typography.labelMedium,
-              fontWeight = FontWeight.SemiBold,
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-              FilledTonalButton(
-                onClick = onAcceptUntrackedProposal,
-                contentPadding = PaddingValues(horizontal = 12.dp),
-                modifier = Modifier.height(34.dp),
-              ) {
-                Text("Oui", style = MaterialTheme.typography.labelMedium)
-              }
-              OutlinedButton(
-                onClick = onDeclineUntrackedProposal,
-                contentPadding = PaddingValues(horizontal = 12.dp),
-                modifier = Modifier.height(34.dp),
-              ) {
-                Text("Non", style = MaterialTheme.typography.labelMedium)
-              }
-            }
-          }
-        }
-      }
-
-      if (activeExperiment != null) {
-        val (exp, assign) = activeExperiment
-        val dayIdx = exp.dayIndexForDate(selectedDate) ?: 1
-        val actionText = if (assign == 'B') exp.interventionLabelB else exp.controlLabelA
-        val leverLabel = criteria.firstOrNull { it.id == exp.leverCriterionId }?.label
-        val detailText =
-          if (leverLabel != null && !actionText.contains(leverLabel, ignoreCase = true)) {
-            "$leverLabel — $actionText"
-          } else {
-            actionText
-          }
-        Surface(
-          color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
-          shape = RoundedCornerShape(10.dp),
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = "Défi du jour ($dayIdx/${exp.durationDays}) : $detailText",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
-              )
-            }
-            TextButton(onClick = { onApplyExperiment(exp.id) }) {
-              Text("Appliquer")
-            }
-          }
-        }
-      }
-
-      if (dayRescue != null && dayRescue.topActions.isNotEmpty()) {
-        Surface(
-          color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-          shape = RoundedCornerShape(10.dp),
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = "Sauver ma journée : ${dayRescue.baselineDisplay} → ${dayRescue.simulatedDisplay}",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary,
-              )
-              val best = dayRescue.topActions.take(2).joinToString(" · ") {
-                "${it.criterion.label} (${it.recommendedDisplay})"
-              }
-              Text(
-                text = "Leviers du jour : $best",
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-            TextButton(onClick = onOpenRescueSimulator) {
-              Text("Simuler →")
-            }
-          }
         }
       }
     }

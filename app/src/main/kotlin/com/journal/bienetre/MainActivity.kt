@@ -1,23 +1,23 @@
 package com.journal.bienetre
 
-import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -27,9 +27,9 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -39,12 +39,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -114,18 +114,16 @@ class MainActivity : ComponentActivity() {
   }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun JournalApp(
   viewModel: JournalViewModel = viewModel(),
   initialShowHealthRationale: Boolean = false,
 ) {
   val uiState by viewModel.uiState.collectAsState()
-  val context = LocalContext.current
   var currentTab by rememberSaveable { mutableStateOf(AppTab.JOURNAL) }
   var requestedAnalysisSubTab by rememberSaveable { mutableIntStateOf(0) }
   var showHealthRationaleDialog by rememberSaveable { mutableStateOf(initialShowHealthRationale) }
-  var showUnsavedBackDialog by remember { mutableStateOf(false) }
+  var showUnsavedEditBackDialog by remember { mutableStateOf(false) }
   val snackbarHostState = remember { SnackbarHostState() }
   val scope = rememberCoroutineScope()
 
@@ -146,7 +144,7 @@ fun JournalApp(
       val result =
         snackbarHostState.showSnackbar(
           message = msg,
-          actionLabel = "Annuler",
+          actionLabel = "ANNULER",
           duration = SnackbarDuration.Indefinite,
         )
       dismissJob.cancel()
@@ -160,6 +158,10 @@ fun JournalApp(
     viewModel.onAppResumed { msg -> showMessage(msg) }
   }
 
+  LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+    viewModel.flushPendingDraft()
+  }
+
   BackHandler(enabled = currentTab != AppTab.JOURNAL) {
     currentTab = AppTab.JOURNAL
   }
@@ -169,77 +171,57 @@ fun JournalApp(
       uiState.existingEntry != null &&
       (uiState.draftValues != uiState.existingEntry!!.values ||
         uiState.draftComment.trim() != uiState.existingEntry!!.comment.trim())
-  val hasNewDraft =
-    uiState.existingEntry == null &&
-      (uiState.draftValues.isNotEmpty() || uiState.draftComment.isNotBlank())
 
-  BackHandler(enabled = currentTab == AppTab.JOURNAL && (uiState.isEditingExisting || hasNewDraft)) {
-    if (uiState.isEditingExisting && !hasEditDiff) {
+  BackHandler(enabled = currentTab == AppTab.JOURNAL && uiState.isEditingExisting) {
+    if (!hasEditDiff) {
       viewModel.cancelEditingExisting()
     } else {
-      showUnsavedBackDialog = true
+      showUnsavedEditBackDialog = true
     }
   }
 
-  if (showUnsavedBackDialog) {
+  if (showUnsavedEditBackDialog) {
     AlertDialog(
-      onDismissRequest = { showUnsavedBackDialog = false },
-      title = {
-        Text(
-          if (uiState.isEditingExisting) "Modifications non enregistrées" else "Brouillon en cours"
-        )
-      },
+      onDismissRequest = { showUnsavedEditBackDialog = false },
+      title = { Text("Modifications non enregistrées") },
       text = {
         Text(
-          if (uiState.isEditingExisting) {
-            "Souhaitez-vous enregistrer vos modifications avant de revenir au récapitulatif ?"
-          } else {
-            "Vous avez commencé la saisie du ${uiState.selectedDateIso}. Que souhaitez-vous faire ?"
-          }
+          "Souhaitez-vous enregistrer vos modifications avant de revenir au récapitulatif ?"
         )
       },
       confirmButton = {
         if (uiState.canSaveCurrentEntry) {
           TextButton(
             onClick = {
-              showUnsavedBackDialog = false
-              val wasEditing = uiState.isEditingExisting
+              showUnsavedEditBackDialog = false
               if (viewModel.saveCurrentEntry()) {
-                if (wasEditing) {
-                  showMessage("Journée enregistrée 🎉")
-                } else {
-                  (context as? Activity)?.finish()
-                }
+                showMessage("Journée enregistrée 🎉")
               }
             }
           ) {
-            Text(if (uiState.isEditingExisting) "Enregistrer" else "Enregistrer et quitter")
+            Text("Enregistrer")
           }
         } else {
-          TextButton(onClick = { showUnsavedBackDialog = false }) {
-            Text(if (uiState.isEditingExisting) "Continuer" else "Rester")
+          TextButton(onClick = { showUnsavedEditBackDialog = false }) {
+            Text("Continuer")
           }
         }
       },
       dismissButton = {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
           if (uiState.canSaveCurrentEntry) {
-            TextButton(onClick = { showUnsavedBackDialog = false }) {
-              Text(if (uiState.isEditingExisting) "Continuer" else "Rester")
+            TextButton(onClick = { showUnsavedEditBackDialog = false }) {
+              Text("Continuer")
             }
           }
           TextButton(
             onClick = {
-              showUnsavedBackDialog = false
-              if (uiState.isEditingExisting) {
-                viewModel.cancelEditingExisting()
-              } else {
-                (context as? Activity)?.finish()
-              }
+              showUnsavedEditBackDialog = false
+              viewModel.cancelEditingExisting()
             }
           ) {
             Text(
-              if (uiState.isEditingExisting) "Abandonner" else "Quitter",
+              "Abandonner",
               color = MaterialTheme.colorScheme.error,
             )
           }
@@ -265,21 +247,6 @@ fun JournalApp(
 
   Scaffold(
     modifier = Modifier.fillMaxSize(),
-    topBar = {
-      CenterAlignedTopAppBar(
-        title = {
-          Text(
-            text = "Journal Bien-Être",
-            fontWeight = FontWeight.Bold,
-          )
-        },
-        colors =
-          TopAppBarDefaults.topAppBarColors(
-            containerColor = MaterialTheme.colorScheme.surface,
-            titleContentColor = MaterialTheme.colorScheme.primary,
-          ),
-      )
-    },
     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     bottomBar = {
       NavigationBar {
@@ -295,134 +262,198 @@ fun JournalApp(
     },
   ) { innerPadding ->
     val screenModifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding)
-    when (currentTab) {
-      AppTab.JOURNAL ->
-        DailyEntryScreen(
-          uiState = uiState,
-          onPreviousDay = viewModel::previousDay,
-          onNextDay = viewModel::nextDay,
-          onSelectDate = viewModel::selectDate,
-          onToggleDiscreteValue = viewModel::toggleDiscreteValue,
-          onSetRawValue = viewModel::setRawValue,
-          onClearValue = viewModel::clearValue,
-          onSetComment = viewModel::setComment,
-          onSaveEntry = {
-            if (viewModel.saveCurrentEntry()) {
-              showMessage("Journée enregistrée 🎉")
-            }
-          },
-          onStartEditing = viewModel::startEditingExisting,
-          onCancelEditing = viewModel::cancelEditingExisting,
-          onDeleteEntry = { dateIso ->
-            viewModel.deleteEntry(dateIso)
-            showMessage("Entrée supprimée")
-          },
-          onOpenCriteriaTab = { currentTab = AppTab.CRITERIA },
-          onSyncPassiveSensors = {
-            viewModel.syncPassiveSensorsForSelectedDate { msg -> showMessage(msg) }
-          },
-          onRefreshPassiveCapabilities = viewModel::refreshPassiveCapabilities,
-          onHealthPermissionsUpdated = {
-            viewModel.onHealthPermissionsUpdated { msg -> showMessage(msg) }
-          },
-          onSetWeatherCity = viewModel::setWeatherCityPreset,
-          onAcceptPassiveConflict = viewModel::acceptPassiveConflictSuggestion,
-          onDismissPassiveConflict = viewModel::dismissPassiveConflictSuggestion,
-          onAcceptUntrackedPassiveProposal = viewModel::acceptUntrackedPassiveProposal,
-          onDeclineUntrackedPassiveProposal = viewModel::declineUntrackedPassiveProposal,
-          onApplyExperimentToDraft = { expId ->
-            viewModel.applyExperimentAssignmentToDraft(expId, uiState.selectedDate)
-            showMessage("Défi du jour appliqué")
-          },
-          onOpenRescueSimulator = {
-            requestedAnalysisSubTab = 2
-            currentTab = AppTab.ANALYSIS
-          },
-          onShowMessage = showMessage,
-          modifier = screenModifier,
+    Column(modifier = screenModifier.fillMaxSize()) {
+      if (uiState.isDemoMode) {
+        DemoModeBanner(
+          onExitDemo = {
+            viewModel.exitDemoMode()
+            showMessage("Mode démo quitté — vos données réelles sont intactes")
+          }
         )
+      }
 
-      AppTab.CRITERIA ->
-        CriteriaScreen(
-          uiState = uiState,
-          onSetTrackingMode = viewModel::setTrackingMode,
-          onSetCausalRole = viewModel::setCausalRole,
-          onAddCustomCriterion = { label, category, low, high, mode, valueType, unit, role ->
-            viewModel.addCustomCriterion(label, category, low, high, mode, valueType, unit, role)
-            showMessage("Critère « $label » ajouté")
-          },
-          onDeleteCustomCriterion = { id ->
-            val backup = viewModel.deleteCustomCriterionWithBackup(id)
-            if (backup != null) {
-              showUndoableMessage("Critère « ${backup.criterion.label} » supprimé") {
-                viewModel.restoreCustomCriterion(backup)
-                showMessage("Critère « ${backup.criterion.label} » restauré")
+      val contentModifier = Modifier.weight(1f).fillMaxWidth()
+      when (currentTab) {
+        AppTab.JOURNAL ->
+          DailyEntryScreen(
+            uiState = uiState,
+            onPreviousDay = viewModel::previousDay,
+            onNextDay = viewModel::nextDay,
+            onSelectDate = viewModel::selectDate,
+            onToggleDiscreteValue = viewModel::toggleDiscreteValue,
+            onSetRawValue = viewModel::setRawValue,
+            onClearValue = viewModel::clearValue,
+            onSetComment = viewModel::setComment,
+            onFlagMissingRequired = viewModel::flagMissingRequiredFields,
+            onSaveEntry = {
+              if (viewModel.saveCurrentEntry()) {
+                showMessage("Journée enregistrée 🎉")
               }
-            }
-          },
-          onToggleAntiBiasOrder = viewModel::toggleAntiBiasOrder,
-          modifier = screenModifier,
-        )
+            },
+            onStartEditing = viewModel::startEditingExisting,
+            onCancelEditing = viewModel::cancelEditingExisting,
+            onDeleteEntry = { dateIso ->
+              val deleted = viewModel.deleteEntryWithBackup(dateIso)
+              if (deleted != null) {
+                showUndoableMessage("Entrée supprimée") {
+                  viewModel.restoreDeletedEntry(deleted)
+                }
+              }
+            },
+            onOpenCriteriaTab = { currentTab = AppTab.CRITERIA },
+            onSyncPassiveSensors = {
+              viewModel.syncPassiveSensorsForSelectedDate { msg -> showMessage(msg) }
+            },
+            onRefreshPassiveCapabilities = viewModel::refreshPassiveCapabilities,
+            onHealthPermissionsUpdated = {
+              viewModel.onHealthPermissionsUpdated { msg -> showMessage(msg) }
+            },
+            onSetWeatherCity = viewModel::setWeatherCityPreset,
+            onAcceptPassiveConflict = viewModel::acceptPassiveConflictSuggestion,
+            onDismissPassiveConflict = viewModel::dismissPassiveConflictSuggestion,
+            onAcceptUntrackedPassiveProposal = viewModel::acceptUntrackedPassiveProposal,
+            onDeclineUntrackedPassiveProposal = viewModel::declineUntrackedPassiveProposal,
+            onApplyExperimentToDraft = { expId ->
+              viewModel.applyExperimentAssignmentToDraft(expId, uiState.selectedDate)
+              showMessage("Défi du jour appliqué")
+            },
+            onOpenRescueSimulator = {
+              requestedAnalysisSubTab = 2
+              currentTab = AppTab.ANALYSIS
+            },
+            onShowMessage = showMessage,
+            modifier = contentModifier,
+          )
 
-      AppTab.ANALYSIS ->
-        AnalysisScreen(
-          uiState = uiState,
-          initialSubTabIndex = requestedAnalysisSubTab,
-          onSubTabChanged = { requestedAnalysisSubTab = it },
-          onSelectTarget = viewModel::setAnalysisTarget,
-          onSelectGoal = viewModel::setAnalysisGoal,
-          onToggleBiasCorrections = viewModel::toggleApplyBiasCorrections,
-          onToggleIncludeMediators = viewModel::toggleIncludeMediatorsInModel,
-          onToggleAntiBiasOrder = viewModel::toggleAntiBiasOrder,
-          onLoadDemoData = {
-            viewModel.loadDemoData90Days()
-            showMessage("Jeu de 90 journées chargé pour l'analyse")
-          },
-          onOpenDateInJournal = { date ->
-            viewModel.selectDate(date)
-            currentTab = AppTab.JOURNAL
-          },
-          onCreateCriterionFromLexicalSignal = { signal ->
-            val created = viewModel.quickCreateCriterionFromLexicalSignal(signal)
-            if (created != null) {
-              showMessage("Critère « ${created.label} » activé dans le Journal")
-            }
-          },
-          onSetSimulatorOverride = viewModel::setSimulatorOverride,
-          onClearSimulatorOverrides = viewModel::clearSimulatorOverrides,
-          onApplyRescueActionToToday = { critId, rawVal ->
-            viewModel.applyRescueActionToToday(critId, rawVal)
-            currentTab = AppTab.JOURNAL
-            showMessage("Action pré-remplie dans le Journal d'aujourd'hui")
-          },
-          onStartExperiment = { suggestion ->
-            viewModel.startExperimentFromSuggestion(suggestion)
-            showMessage("Expérience N-of-1 démarrée pour 14 jours")
-          },
-          onRecordExperimentAdherence = viewModel::recordExperimentAdherence,
-          onDeleteExperiment = { expId ->
-            viewModel.deleteExperiment(expId)
-            showMessage("Expérience supprimée")
-          },
-          modifier = screenModifier,
-        )
+        AppTab.CRITERIA ->
+          CriteriaScreen(
+            uiState = uiState,
+            onSetTrackingMode = viewModel::setTrackingMode,
+            onSetCausalRole = viewModel::setCausalRole,
+            onAddCustomCriterion = { label, category, low, high, mode, valueType, unit, role ->
+              viewModel.addCustomCriterion(label, category, low, high, mode, valueType, unit, role)
+              showMessage("Critère « $label » ajouté")
+            },
+            onDeleteCustomCriterion = { id ->
+              val backup = viewModel.deleteCustomCriterionWithBackup(id)
+              if (backup != null) {
+                showUndoableMessage("Critère « ${backup.criterion.label} » supprimé") {
+                  viewModel.restoreCustomCriterion(backup)
+                  showMessage("Critère « ${backup.criterion.label} » restauré")
+                }
+              }
+            },
+            onToggleAntiBiasOrder = viewModel::toggleAntiBiasOrder,
+            onToggleAutoAdvance = viewModel::toggleAutoAdvance,
+            modifier = contentModifier,
+          )
 
-      AppTab.CSV ->
-        CsvExportScreen(
-          uiState = uiState,
-          onSetDelimiter = viewModel::setDelimiter,
-          onToggleIncludeMetadata = viewModel::toggleIncludeMetadataInCsv,
-          onPrepareShareFile = viewModel::prepareShareFile,
-          onImportCsvContent = viewModel::importCsvContent,
-          onLoadDemoData = viewModel::loadDemoData90Days,
-          onClearAllEntries = viewModel::clearAllEntries,
-          onOpenDateInJournal = { date ->
-            viewModel.selectDate(date)
-            currentTab = AppTab.JOURNAL
-          },
-          onShowMessage = showMessage,
-          modifier = screenModifier,
+        AppTab.ANALYSIS ->
+          AnalysisScreen(
+            uiState = uiState,
+            initialSubTabIndex = requestedAnalysisSubTab,
+            onSubTabChanged = { requestedAnalysisSubTab = it },
+            onSelectTarget = viewModel::setAnalysisTarget,
+            onSelectGoal = viewModel::setAnalysisGoal,
+            onToggleBiasCorrections = viewModel::toggleApplyBiasCorrections,
+            onToggleIncludeMediators = viewModel::toggleIncludeMediatorsInModel,
+            onToggleAntiBiasOrder = viewModel::toggleAntiBiasOrder,
+            onLoadDemoData = {
+              viewModel.loadDemoData90Days()
+              showMessage("Mode démo activé (90 journées fictives)")
+            },
+            onOpenDateInJournal = { date ->
+              viewModel.selectDate(date)
+              currentTab = AppTab.JOURNAL
+            },
+            onCreateCriterionFromLexicalSignal = { signal ->
+              val created = viewModel.quickCreateCriterionFromLexicalSignal(signal)
+              if (created != null) {
+                showMessage("Critère « ${created.label} » activé dans le Journal")
+              }
+            },
+            onSetSimulatorOverride = viewModel::setSimulatorOverride,
+            onClearSimulatorOverrides = viewModel::clearSimulatorOverrides,
+            onApplyRescueActionToToday = { critId, rawVal ->
+              viewModel.applyRescueActionToToday(critId, rawVal)
+              currentTab = AppTab.JOURNAL
+              showMessage("Action pré-remplie dans le Journal d'aujourd'hui")
+            },
+            onStartExperiment = { suggestion ->
+              viewModel.startExperimentFromSuggestion(suggestion)
+              showMessage("Expérience N-of-1 démarrée pour 14 jours")
+            },
+            onRecordExperimentAdherence = viewModel::recordExperimentAdherence,
+            onDeleteExperiment = { expId ->
+              viewModel.deleteExperiment(expId)
+              showMessage("Expérience supprimée")
+            },
+            modifier = contentModifier,
+          )
+
+        AppTab.CSV ->
+          CsvExportScreen(
+            uiState = uiState,
+            onSetDelimiter = viewModel::setDelimiter,
+            onToggleIncludeMetadata = viewModel::toggleIncludeMetadataInCsv,
+            onPrepareShareFile = viewModel::prepareShareFile,
+            onImportCsvContent = viewModel::importCsvContent,
+            onLoadDemoData = {
+              viewModel.loadDemoData90Days()
+              showMessage("Mode démo activé (90 journées fictives)")
+            },
+            onExitDemoMode = {
+              viewModel.exitDemoMode()
+              showMessage("Mode démo quitté — vos données réelles sont intactes")
+            },
+            onClearAllEntries = {
+              val backup = viewModel.clearAllEntriesWithBackup()
+              if (backup != null) {
+                showUndoableMessage("Entrées supprimées") {
+                  viewModel.restoreClearedEntries(backup)
+                }
+              }
+            },
+            onOpenDateInJournal = { date ->
+              viewModel.selectDate(date)
+              currentTab = AppTab.JOURNAL
+            },
+            onShowMessage = showMessage,
+            modifier = contentModifier,
+          )
+      }
+    }
+  }
+}
+
+@Composable
+private fun DemoModeBanner(onExitDemo: () -> Unit) {
+  Surface(
+    color = MaterialTheme.colorScheme.tertiaryContainer,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "Vous explorez des données fictives",
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onTertiaryContainer,
+        modifier = Modifier.weight(1f),
+      )
+      TextButton(
+        onClick = onExitDemo,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+      ) {
+        Text(
+          text = "Quitter",
+          fontWeight = FontWeight.Bold,
+          color = MaterialTheme.colorScheme.onTertiaryContainer,
         )
+      }
     }
   }
 }

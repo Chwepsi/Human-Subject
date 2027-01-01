@@ -76,6 +76,7 @@ fun CsvExportScreen(
   onPrepareShareFile: () -> File,
   onImportCsvContent: (String) -> Int,
   onLoadDemoData: () -> Unit,
+  onExitDemoMode: () -> Unit = {},
   onClearAllEntries: () -> Unit,
   onOpenDateInJournal: (LocalDate) -> Unit,
   onShowMessage: (String) -> Unit,
@@ -123,10 +124,10 @@ fun CsvExportScreen(
   if (showDemoConfirm) {
     AlertDialog(
       onDismissRequest = { showDemoConfirm = false },
-      title = { Text("Générer 90 jours d'exemple ?") },
+      title = { Text("Explorer 90 jours d'exemple ?") },
       text = {
         Text(
-          "Remplace les entrées actuelles par 90 journées réalistes multi-formats pour explorer immédiatement l'onglet Analyse et le CSV."
+          "Ouvre un Mode démo isolé avec 90 journées réalistes multi-formats pour explorer l'onglet Analyse et le CSV sans modifier ni écraser vos vraies données."
         )
       },
       confirmButton = {
@@ -134,10 +135,9 @@ fun CsvExportScreen(
           onClick = {
             showDemoConfirm = false
             onLoadDemoData()
-            onShowMessage("90 journées d'exemple générées")
           }
         ) {
-          Text("Générer")
+          Text("Ouvrir la démo")
         }
       },
       dismissButton = {
@@ -152,7 +152,7 @@ fun CsvExportScreen(
       title = { Text("Effacer toutes les entrées ?") },
       text = {
         Text(
-          "Toutes les journées enregistrées seront supprimées (vos critères configurés sont conservés)."
+          "Toutes les journées enregistrées seront supprimées (vos critères configurés sont conservés). Vous pourrez annuler pendant 5 secondes."
         )
       },
       confirmButton = {
@@ -160,7 +160,6 @@ fun CsvExportScreen(
           onClick = {
             showClearConfirm = false
             onClearAllEntries()
-            onShowMessage("Journal vidé")
           }
         ) {
           Text("Tout effacer", color = MaterialTheme.colorScheme.error)
@@ -397,13 +396,24 @@ fun CsvExportScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            FilledTonalButton(
-              onClick = { showDemoConfirm = true },
-              modifier = Modifier.weight(1f).height(46.dp),
-              shape = RoundedCornerShape(10.dp),
-              contentPadding = PaddingValues(horizontal = 8.dp),
-            ) {
-              Text("Générer 90 jours d'exemple", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (uiState.isDemoMode) {
+              FilledTonalButton(
+                onClick = onExitDemoMode,
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+              ) {
+                Text("Quitter le mode démo", maxLines = 1, overflow = TextOverflow.Ellipsis)
+              }
+            } else {
+              FilledTonalButton(
+                onClick = { showDemoConfirm = true },
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+              ) {
+                Text("Explorer 90 j de démo", maxLines = 1, overflow = TextOverflow.Ellipsis)
+              }
             }
             OutlinedButton(
               onClick = { showClearConfirm = true },

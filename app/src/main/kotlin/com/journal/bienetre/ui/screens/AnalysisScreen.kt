@@ -131,10 +131,10 @@ fun AnalysisScreen(
   if (showDemoConfirm) {
     AlertDialog(
       onDismissRequest = { showDemoConfirm = false },
-      title = { Text("Charger 90 jours d'exemple ?") },
+      title = { Text("Explorer 90 jours d'exemple ?") },
       text = {
         Text(
-          "Cette action remplace les entrées actuelles par un jeu réaliste de 90 journées (notes, heures de coucher, durées de sommeil/sport, caféine, contexte et métadonnées de saisie) pour tester la régression temporelle, les archétypes et l'audit des biais."
+          "Ouvre un Mode démo séparé avec 90 journées réalistes (notes, heures de coucher, sommeil/sport, caféine, contexte et métadonnées) pour tester les analyses sans modifier ni écraser vos vraies données."
         )
       },
       confirmButton = {
@@ -144,7 +144,7 @@ fun AnalysisScreen(
             onLoadDemoData()
           }
         ) {
-          Text("Charger l'exemple")
+          Text("Ouvrir la démo")
         }
       },
       dismissButton = {
@@ -665,6 +665,11 @@ private fun RigorScoreCard(
           else "Activer le protocole anti-biais d'ordre (saisie)"
         )
       }
+      Text(
+        text = "Plus rigoureux, un peu plus lent · ordre figé dès le début de la saisie",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
     }
   }
 }
