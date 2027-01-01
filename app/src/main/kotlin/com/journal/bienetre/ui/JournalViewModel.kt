@@ -1,0 +1,934 @@
+package com.journal.bienetre.ui
+
+import android.app.Application
+import android.content.Context
+import android.os.SystemClock
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.journal.bienetre.analytics.CommentLexicalSignal
+import com.journal.bienetre.analytics.ExperimentCandidateSuggestion
+import com.journal.bienetre.analytics.OptimizationGoal
+import com.journal.bienetre.analytics.SurpriseAndNOf1Engine
+import com.journal.bienetre.analytics.TabularAnalyticsEngine
+import com.journal.bienetre.analytics.TabularRegressionReport
+import com.journal.bienetre.data.CsvExporter
+import com.journal.bienetre.data.DemoDataGenerator
+import com.journal.bienetre.data.JournalRepository
+import com.journal.bienetre.data.PassiveCapabilitiesStatus
+import com.journal.bienetre.data.PassiveCollectorManager
+import com.journal.bienetre.model.CausalRole
+import com.journal.bienetre.model.CorrelationResult
+import com.journal.bienetre.model.Criterion
+import com.journal.bienetre.model.CriterionSmartDefaults
+import com.journal.bienetre.model.CriterionValueType
+import com.journal.bienetre.model.CsvDelimiter
+import com.journal.bienetre.model.DailyEntry
+import com.journal.bienetre.model.EntryMetadata
+import com.journal.bienetre.model.ExperimentStatus
+import com.journal.bienetre.model.NOf1Experiment
+import com.journal.bienetre.model.PassiveMergePlan
+import com.journal.bienetre.model.PassiveValueSuggestion
+import com.journal.bienetre.model.TrackingMode
+import com.journal.bienetre.model.ValueFormatters
+import java.io.File
+import java.time.LocalDate
+import java.time.ZonedDateTime
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.random.Random
+
+data class DeletedCustomCriterionBackup(
+  val criterion: Criterion,
+  val valuesByDate: Map<String, String>,
+  val draftValue: String?,
+)
+
+data class JournalUiState(
+  val selectedDate: LocalDate = LocalDate.now(),
+  val criteria: List<Criterion> = emptyList(),
+  val entriesByDate: Map<String, DailyEntry> = emptyMap(),
+  val draftValues: Map<String, String> = emptyMap(),
+  val draftComment: String = "",
+  val isEditingExisting: Boolean = false,
+  val delimiter: CsvDelimiter = CsvDelimiter.COMMA,
+  val includeMetadataInCsv: Boolean = false,
+  val antiBiasOrderEnabled: Boolean = false,
+  val analysisTargetId: String = "satisfaction",
+  val analysisGoal: OptimizationGoal = OptimizationGoal.MAXIMIZE,
+  val applyBiasCorrections: Boolean = true,
+  val includeMediatorsInModel: Boolean = false,
+  val experiments: List<NOf1Experiment> = emptyList(),
+  val simulatorOverrides: Map<String, String> = emptyMap(),
+  val passiveCapabilities: PassiveCapabilitiesStatus? = null,
+  val passiveSourceBadgesForDraft: Map<String, String> = emptyMap(),
+  val passiveConflictSuggestionsForDraft: Map<String, PassiveValueSuggestion> = emptyMap(),
+  val pendingUntrackedPassiveProposal: Map<String, PassiveValueSuggestion> = emptyMap(),
+  val isSyncingPassive: Boolean = false,
+  val lastPassiveSyncMessage: String? = null,
+  val regressionReport: TabularRegressionReport? = null,
+  val isAnalyzing: Boolean = false,
+) {
+  val selectedDateIso: String
+    get() = selectedDate.toString()
+
+  val existingEntry: DailyEntry?
+    get() = entriesByDate[selectedDateIso]
+
+  val isFormVisible: Boolean
+    get() = existingEntry == null || isEditingExisting
+
+  val requiredCriteria: List<Criterion>
+    get() = orderCriteriaForForm(criteria.filter { it.trackingMode == TrackingMode.REQUIRED })
+
+  val optionalCriteria: List<Criterion>
+    get() = orderCriteriaForForm(criteria.filter { it.trackingMode == TrackingMode.OPTIONAL })
+
+  private fun orderCriteriaForForm(list: List<Criterion>): List<Criterion> {
+    if (!antiBiasOrderEnabled || list.size <= 1) return list
+    val objective = list.filter { it.valueType != CriterionValueType.SCALE_5 }
+    val subjective = list.filter { it.valueType == CriterionValueType.SCALE_5 }
+    val shuffledSubjective =
+      if (subjective.size <= 1) subjective
+      else subjective.shuffled(Random(selectedDate.toEpochDay()))
+    return objective + shuffledSubjective
+  }
+
+  val missingRequiredCount: Int
+    get() =
+      requiredCriteria.count { crit ->
+        val raw = draftValues[crit.id].orEmpty()
+        !ValueFormatters.isValidValue(crit.valueType, raw)
+      }
+
+  val canSaveCurrentEntry: Boolean
+    get() = missingRequiredCount == 0
+
+  val sortedEntriesDesc: List<DailyEntry>
+    get() = entriesByDate.values.sortedByDescending { it.date }
+
+  val activeCsvColumns: List<Criterion>
+    get() = CsvExporter.activeCsvColumns(criteria, entriesByDate.values.toList())
+
+  val csvText: String
+    get() =
+      CsvExporter.generateCsv(
+        criteria = criteria,
+        entries = entriesByDate.values.toList(),
+        delimiter = delimiter.char,
+        includeMetadata = includeMetadataInCsv,
+      )
+
+  val correlations: List<CorrelationResult>
+    get() = CsvExporter.computeCorrelations(criteria, entriesByDate.values.toList(), minSharedDays = 3)
+
+  val analyzableTargets: List<Criterion>
+    get() {
+      val entries = entriesByDate.values
+      return criteria.filter { crit ->
+        crit.valueType.isQuantitative &&
+          (crit.trackingMode != TrackingMode.NONE ||
+            entries.any { !it.values[crit.id].isNullOrBlank() })
+      }
+    }
+
+  val textSuggestionsByCriterion: Map<String, List<String>>
+    get() {
+      val textCriteria = criteria.filter { it.valueType == CriterionValueType.TEXT }
+      if (textCriteria.isEmpty()) return emptyMap()
+      return textCriteria.associate { crit ->
+        val topValues =
+          entriesByDate.values
+            .mapNotNull { it.values[crit.id]?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .take(6)
+            .map { it.key }
+        crit.id to topValues
+      }
+    }
+
+  val activeExperimentForSelectedDate: Pair<NOf1Experiment, Char>?
+    get() {
+      for (exp in experiments) {
+        if (exp.status != ExperimentStatus.ACTIVE) continue
+        val assign = exp.assignmentForDate(selectedDate)
+        if (assign != null) return exp to assign
+      }
+      return null
+    }
+}
+
+class JournalViewModel(application: Application) : AndroidViewModel(application) {
+  private val repository = JournalRepository(application)
+  private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  private val _uiState =
+    MutableStateFlow(
+      JournalUiState(
+        delimiter =
+          prefs.getString(KEY_CSV_DELIMITER, null)?.let {
+            runCatching { CsvDelimiter.valueOf(it) }.getOrNull()
+          } ?: CsvDelimiter.COMMA,
+        includeMetadataInCsv = prefs.getBoolean(KEY_CSV_INCLUDE_METADATA, false),
+        antiBiasOrderEnabled = prefs.getBoolean(KEY_ANTI_BIAS_ORDER, false),
+        passiveCapabilities = PassiveCollectorManager.getCapabilitiesStatus(application),
+      )
+    )
+  val uiState: StateFlow<JournalUiState> = _uiState.asStateFlow()
+
+  private var analysisJob: Job? = null
+
+  // Passive form paradata session tracking
+  private var sessionActiveDurationMs: Long = 0L
+  private var sessionInteractionCount: Int = 0
+  private var lastInteractionElapsedMs: Long = 0L
+  private var sessionPassiveSensorCount: Int = 0
+
+  init {
+    reloadAll(keepDraft = false)
+    repository.syncInternalCsv(_uiState.value.delimiter, _uiState.value.includeMetadataInCsv)
+  }
+
+  private fun resetSessionTelemetry() {
+    sessionActiveDurationMs = 0L
+    sessionInteractionCount = 0
+    lastInteractionElapsedMs = SystemClock.elapsedRealtime()
+    sessionPassiveSensorCount = 0
+  }
+
+  private fun recordFormInteraction() {
+    val now = SystemClock.elapsedRealtime()
+    if (lastInteractionElapsedMs == 0L) {
+      sessionActiveDurationMs += 600L
+    } else {
+      val delta = (now - lastInteractionElapsedMs).coerceIn(250L, 30_000L)
+      sessionActiveDurationMs += delta
+    }
+    lastInteractionElapsedMs = now
+    sessionInteractionCount++
+  }
+
+  private fun reloadAll(keepDraft: Boolean) {
+    val criteria = repository.getAllCriteria()
+    val entries = repository.getAllEntries().associateBy { it.date }
+    val experiments = repository.getAllExperiments()
+    val caps = PassiveCollectorManager.getCapabilitiesStatus(getApplication())
+    if (!keepDraft) resetSessionTelemetry()
+    _uiState.update { current ->
+      val existing = entries[current.selectedDateIso]
+      val validTargetId =
+        if (criteria.any { it.id == current.analysisTargetId && it.valueType.isQuantitative }) {
+          current.analysisTargetId
+        } else {
+          criteria.firstOrNull { it.valueType.isQuantitative }?.id ?: "satisfaction"
+        }
+
+      if (keepDraft) {
+        current.copy(
+          criteria = criteria,
+          entriesByDate = entries,
+          experiments = experiments,
+          passiveCapabilities = caps,
+          analysisTargetId = validTargetId,
+        )
+      } else {
+        current.copy(
+          criteria = criteria,
+          entriesByDate = entries,
+          experiments = experiments,
+          passiveCapabilities = caps,
+          draftValues = existing?.values ?: emptyMap(),
+          draftComment = existing?.comment ?: "",
+          passiveSourceBadgesForDraft = emptyMap(),
+          passiveConflictSuggestionsForDraft = emptyMap(),
+          pendingUntrackedPassiveProposal = emptyMap(),
+          isEditingExisting = false,
+          analysisTargetId = validTargetId,
+        )
+      }
+    }
+    refreshRegressionAnalysis()
+  }
+
+  private fun refreshRegressionAnalysis() {
+    val snapshot = _uiState.value
+    val targetExists =
+      snapshot.criteria.any { it.id == snapshot.analysisTargetId && it.valueType.isQuantitative }
+    if (!targetExists) return
+
+    analysisJob?.cancel()
+    analysisJob =
+      viewModelScope.launch {
+        _uiState.update { it.copy(isAnalyzing = true) }
+        val report =
+          withContext(Dispatchers.Default) {
+            val today = LocalDate.now()
+            val todayEntryValues = snapshot.entriesByDate[today.toString()]?.values.orEmpty()
+            val effectiveTodayValues =
+              if (snapshot.selectedDate == today) snapshot.draftValues else todayEntryValues
+            val entryList = snapshot.entriesByDate.values.toList()
+            val primary =
+              TabularAnalyticsEngine.analyze(
+                criteria = snapshot.criteria,
+                entries = entryList,
+                targetCriterionId = snapshot.analysisTargetId,
+                goal = snapshot.analysisGoal,
+                applyBiasCorrections = snapshot.applyBiasCorrections,
+                includeMediatorsInModel = snapshot.includeMediatorsInModel,
+                todayDate = today,
+                todayDraftValues = effectiveTodayValues,
+                simulatorOverrides = snapshot.simulatorOverrides,
+                experiments = snapshot.experiments,
+              )
+            if (snapshot.applyBiasCorrections && primary.sampleSize >= 7) {
+              val rawBaseline =
+                TabularAnalyticsEngine.analyze(
+                  criteria = snapshot.criteria,
+                  entries = entryList,
+                  targetCriterionId = snapshot.analysisTargetId,
+                  goal = snapshot.analysisGoal,
+                  applyBiasCorrections = false,
+                  includeMediatorsInModel = snapshot.includeMediatorsInModel,
+                  todayDate = today,
+                  todayDraftValues = effectiveTodayValues,
+                  simulatorOverrides = snapshot.simulatorOverrides,
+                  experiments = snapshot.experiments,
+                )
+              primary.copy(rawComparisonRSquared = rawBaseline.rSquared)
+            } else {
+              primary
+            }
+          }
+        _uiState.update { it.copy(regressionReport = report, isAnalyzing = false) }
+      }
+  }
+
+  fun selectDate(date: LocalDate) {
+    val today = LocalDate.now()
+    val clamped = if (date.isAfter(today)) today else date
+    resetSessionTelemetry()
+    _uiState.update { current ->
+      val existing = current.entriesByDate[clamped.toString()]
+      current.copy(
+        selectedDate = clamped,
+        draftValues = existing?.values ?: emptyMap(),
+        draftComment = existing?.comment ?: "",
+        passiveSourceBadgesForDraft = emptyMap(),
+        passiveConflictSuggestionsForDraft = emptyMap(),
+        pendingUntrackedPassiveProposal = emptyMap(),
+        isEditingExisting = false,
+      )
+    }
+  }
+
+  fun previousDay() {
+    selectDate(_uiState.value.selectedDate.minusDays(1))
+  }
+
+  fun nextDay() {
+    val tomorrow = _uiState.value.selectedDate.plusDays(1)
+    if (!tomorrow.isAfter(LocalDate.now())) {
+      selectDate(tomorrow)
+    }
+  }
+
+  fun toggleDiscreteValue(criterionId: String, rawValue: String) {
+    if (_uiState.value.draftValues[criterionId] == rawValue) return
+    recordFormInteraction()
+    _uiState.update { current ->
+      val nextValues = current.draftValues.toMutableMap()
+      nextValues[criterionId] = rawValue
+      current.copy(
+        draftValues = nextValues,
+        passiveSourceBadgesForDraft = current.passiveSourceBadgesForDraft - criterionId,
+        passiveConflictSuggestionsForDraft = current.passiveConflictSuggestionsForDraft - criterionId,
+      )
+    }
+  }
+
+  fun setRawValue(criterionId: String, rawValue: String) {
+    recordFormInteraction()
+    _uiState.update { current ->
+      val nextValues = current.draftValues.toMutableMap()
+      if (rawValue.isEmpty()) {
+        nextValues.remove(criterionId)
+      } else {
+        nextValues[criterionId] = rawValue
+      }
+      current.copy(
+        draftValues = nextValues,
+        passiveSourceBadgesForDraft = current.passiveSourceBadgesForDraft - criterionId,
+        passiveConflictSuggestionsForDraft = current.passiveConflictSuggestionsForDraft - criterionId,
+      )
+    }
+  }
+
+  fun clearValue(criterionId: String) {
+    recordFormInteraction()
+    _uiState.update { current ->
+      current.copy(
+        draftValues = current.draftValues - criterionId,
+        passiveSourceBadgesForDraft = current.passiveSourceBadgesForDraft - criterionId,
+        passiveConflictSuggestionsForDraft = current.passiveConflictSuggestionsForDraft - criterionId,
+      )
+    }
+  }
+
+  fun setComment(comment: String) {
+    recordFormInteraction()
+    _uiState.update { it.copy(draftComment = comment) }
+  }
+
+  fun startEditingExisting() {
+    resetSessionTelemetry()
+    _uiState.update { current ->
+      val existing = current.existingEntry ?: return@update current
+      current.copy(
+        draftValues = existing.values,
+        draftComment = existing.comment,
+        isEditingExisting = true,
+      )
+    }
+  }
+
+  fun cancelEditingExisting() {
+    resetSessionTelemetry()
+    _uiState.update { current ->
+      val existing = current.existingEntry
+      current.copy(
+        draftValues = existing?.values ?: emptyMap(),
+        draftComment = existing?.comment ?: "",
+        passiveSourceBadgesForDraft = emptyMap(),
+        passiveConflictSuggestionsForDraft = emptyMap(),
+        pendingUntrackedPassiveProposal = emptyMap(),
+        isEditingExisting = false,
+      )
+    }
+  }
+
+  fun saveCurrentEntry(): Boolean {
+    val state = _uiState.value
+    if (!state.canSaveCurrentEntry) return false
+
+    val criteriaById = state.criteria.associateBy { it.id }
+    val trackedIds =
+      state.criteria.filter { it.trackingMode != TrackingMode.NONE }.map { it.id }.toSet()
+
+    val normalizedValues = mutableMapOf<String, String>()
+    for ((id, raw) in state.draftValues) {
+      val crit = criteriaById[id] ?: continue
+      val isAllowed = id in trackedIds || state.existingEntry?.values?.containsKey(id) == true
+      if (!isAllowed) continue
+      val normalized = ValueFormatters.normalizeRawValue(crit.valueType, raw) ?: continue
+      normalizedValues[id] = normalized
+    }
+
+    val nowZoned = ZonedDateTime.now()
+    val nowMs = nowZoned.toInstant().toEpochMilli()
+    val prevMeta = state.existingEntry?.metadata
+    val isUpdatingExisting = state.existingEntry != null
+
+    val delayHours =
+      if (isUpdatingExisting && prevMeta != null && prevMeta.submittedAtEpochMs > 0L) {
+        prevMeta.retrospectiveDelayHours
+      } else {
+        ValueFormatters.computeRetrospectiveDelayHours(state.selectedDate, nowZoned)
+      }
+
+    val metadata =
+      EntryMetadata(
+        submittedAtEpochMs = nowMs,
+        activeDurationMs = sessionActiveDurationMs.coerceAtLeast(500L),
+        interactionCount = sessionInteractionCount.coerceAtLeast(normalizedValues.size),
+        editCount = if (isUpdatingExisting) (prevMeta?.editCount ?: 0) + 1 else 0,
+        retrospectiveDelayHours = delayHours,
+        submitMinutesOfDay = nowZoned.hour * 60 + nowZoned.minute,
+        orderCounterbalanced = state.antiBiasOrderEnabled,
+        passiveSensorCount =
+          maxOf(sessionPassiveSensorCount, prevMeta?.passiveSensorCount ?: 0),
+      )
+
+    val entry =
+      DailyEntry(
+        date = state.selectedDateIso,
+        values = normalizedValues,
+        comment = state.draftComment.trim(),
+        updatedAt = nowMs,
+        metadata = metadata,
+      )
+    repository.saveDailyEntry(entry, state.delimiter, state.includeMetadataInCsv)
+    reloadAll(keepDraft = false)
+    return true
+  }
+
+  fun deleteEntry(dateIso: String) {
+    val state = _uiState.value
+    repository.deleteDailyEntry(dateIso, state.delimiter, state.includeMetadataInCsv)
+    reloadAll(keepDraft = false)
+  }
+
+  fun setTrackingMode(criterionId: String, mode: TrackingMode) {
+    val state = _uiState.value
+    if (mode != TrackingMode.NONE) {
+      val declined = prefs.getStringSet(KEY_DECLINED_PASSIVE_CRITERIA, emptySet()).orEmpty()
+      if (criterionId in declined) {
+        prefs.edit().putStringSet(KEY_DECLINED_PASSIVE_CRITERIA, declined - criterionId).apply()
+      }
+    }
+    repository.updateTrackingMode(criterionId, mode, state.delimiter, state.includeMetadataInCsv)
+    reloadAll(keepDraft = true)
+  }
+
+  fun setCausalRole(criterionId: String, role: CausalRole) {
+    repository.updateCausalRole(criterionId, role)
+    reloadAll(keepDraft = true)
+  }
+
+  fun addCustomCriterion(
+    label: String,
+    category: String,
+    lowLabel: String,
+    highLabel: String,
+    trackingMode: TrackingMode,
+    valueType: CriterionValueType,
+    unit: String,
+    causalRole: CausalRole = CausalRole.inferDefault("", label, category, valueType),
+  ) {
+    if (label.isBlank()) return
+    val state = _uiState.value
+    repository.addCustomCriterion(
+      label = label,
+      category = category,
+      lowLabel = lowLabel,
+      highLabel = highLabel,
+      trackingMode = trackingMode,
+      valueType = valueType,
+      unit = unit,
+      causalRole = causalRole,
+      delimiter = state.delimiter,
+      includeMetadata = state.includeMetadataInCsv,
+    )
+    reloadAll(keepDraft = true)
+  }
+
+  fun quickCreateCriterionFromLexicalSignal(signal: CommentLexicalSignal): Criterion? {
+    val label = signal.suggestedCriterionLabel
+    val state = _uiState.value
+    val existing = state.criteria.firstOrNull { it.label.equals(label, ignoreCase = true) }
+    if (existing != null) {
+      if (existing.trackingMode == TrackingMode.NONE) {
+        repository.updateTrackingMode(
+          existing.id,
+          TrackingMode.OPTIONAL,
+          state.delimiter,
+          state.includeMetadataInCsv,
+        )
+        reloadAll(keepDraft = true)
+      }
+      return existing
+    }
+    val created =
+      repository.addCustomCriterion(
+        label = label,
+        category = "Loisirs & Environnement",
+        lowLabel = "Non",
+        highLabel = "Oui",
+        trackingMode = TrackingMode.OPTIONAL,
+        valueType = signal.suggestedValueType,
+        unit = "",
+        causalRole = CausalRole.LEVER,
+        delimiter = state.delimiter,
+        includeMetadata = state.includeMetadataInCsv,
+      )
+    reloadAll(keepDraft = true)
+    return created
+  }
+
+  fun deleteCustomCriterionWithBackup(criterionId: String): DeletedCustomCriterionBackup? {
+    val state = _uiState.value
+    val criterion =
+      state.criteria.firstOrNull { it.id == criterionId && it.isCustom } ?: return null
+    val valuesByDate =
+      state.entriesByDate
+        .mapNotNull { (date, entry) -> entry.values[criterionId]?.let { date to it } }
+        .toMap()
+    val backup =
+      DeletedCustomCriterionBackup(
+        criterion = criterion,
+        valuesByDate = valuesByDate,
+        draftValue = state.draftValues[criterionId],
+      )
+    repository.deleteCustomCriterion(criterionId, state.delimiter, state.includeMetadataInCsv)
+    _uiState.update {
+      it.copy(
+        draftValues = it.draftValues - criterionId,
+        passiveSourceBadgesForDraft = it.passiveSourceBadgesForDraft - criterionId,
+        passiveConflictSuggestionsForDraft = it.passiveConflictSuggestionsForDraft - criterionId,
+      )
+    }
+    reloadAll(keepDraft = true)
+    return backup
+  }
+
+  fun deleteCustomCriterion(criterionId: String) {
+    deleteCustomCriterionWithBackup(criterionId)
+  }
+
+  fun restoreCustomCriterion(backup: DeletedCustomCriterionBackup) {
+    val state = _uiState.value
+    repository.restoreCustomCriterion(
+      criterion = backup.criterion,
+      valuesByDate = backup.valuesByDate,
+      delimiter = state.delimiter,
+      includeMetadata = state.includeMetadataInCsv,
+    )
+    if (backup.draftValue != null) {
+      _uiState.update { current ->
+        current.copy(draftValues = current.draftValues + (backup.criterion.id to backup.draftValue))
+      }
+    }
+    reloadAll(keepDraft = true)
+  }
+
+  fun setDelimiter(delimiter: CsvDelimiter) {
+    prefs.edit().putString(KEY_CSV_DELIMITER, delimiter.name).apply()
+    _uiState.update { it.copy(delimiter = delimiter) }
+    repository.syncInternalCsv(delimiter, _uiState.value.includeMetadataInCsv)
+  }
+
+  fun toggleIncludeMetadataInCsv() {
+    val next = !_uiState.value.includeMetadataInCsv
+    prefs.edit().putBoolean(KEY_CSV_INCLUDE_METADATA, next).apply()
+    _uiState.update { it.copy(includeMetadataInCsv = next) }
+    repository.syncInternalCsv(_uiState.value.delimiter, next)
+  }
+
+  fun toggleAntiBiasOrder() {
+    val next = !_uiState.value.antiBiasOrderEnabled
+    prefs.edit().putBoolean(KEY_ANTI_BIAS_ORDER, next).apply()
+    _uiState.update { it.copy(antiBiasOrderEnabled = next) }
+  }
+
+  fun toggleApplyBiasCorrections() {
+    _uiState.update { it.copy(applyBiasCorrections = !it.applyBiasCorrections) }
+    refreshRegressionAnalysis()
+  }
+
+  fun toggleIncludeMediatorsInModel() {
+    _uiState.update { it.copy(includeMediatorsInModel = !it.includeMediatorsInModel) }
+    refreshRegressionAnalysis()
+  }
+
+  fun setSimulatorOverride(criterionId: String, rawValue: String?) {
+    _uiState.update { current ->
+      val next = current.simulatorOverrides.toMutableMap()
+      if (rawValue == null) next.remove(criterionId) else next[criterionId] = rawValue
+      current.copy(simulatorOverrides = next)
+    }
+    refreshRegressionAnalysis()
+  }
+
+  fun clearSimulatorOverrides() {
+    if (_uiState.value.simulatorOverrides.isEmpty()) return
+    _uiState.update { it.copy(simulatorOverrides = emptyMap()) }
+    refreshRegressionAnalysis()
+  }
+
+  fun applyRescueActionToToday(criterionId: String, rawValue: String) {
+    val today = LocalDate.now()
+    val state = _uiState.value
+    val existingToday = state.entriesByDate[today.toString()]
+    _uiState.update { current ->
+      val baseValues =
+        if (current.selectedDate == today) current.draftValues
+        else existingToday?.values.orEmpty()
+      current.copy(
+        selectedDate = today,
+        isEditingExisting = existingToday != null,
+        draftValues = baseValues + (criterionId to rawValue),
+        draftComment = if (current.selectedDate == today) current.draftComment else existingToday?.comment.orEmpty(),
+      )
+    }
+    refreshRegressionAnalysis()
+  }
+
+  fun startExperimentFromSuggestion(suggestion: ExperimentCandidateSuggestion) {
+    val startDate = LocalDate.now()
+    val exp =
+      NOf1Experiment(
+        id = "exp_${UUID.randomUUID().toString().take(8)}",
+        title = suggestion.title,
+        leverCriterionId = suggestion.leverCriterion.id,
+        targetCriterionId = _uiState.value.analysisTargetId,
+        controlLabelA = suggestion.controlLabelA,
+        interventionLabelB = suggestion.interventionLabelB,
+        interventionRawValueB = suggestion.interventionRawValueB,
+        controlRawValueA = suggestion.controlRawValueA,
+        outcomeLagDays = suggestion.outcomeLagDays,
+        startDate = startDate.toString(),
+        durationDays = 14,
+        scheduleAB = SurpriseAndNOf1Engine.generateCounterbalancedSchedule(14, startDate.toEpochDay()),
+        status = ExperimentStatus.ACTIVE,
+      )
+    repository.saveExperiment(exp)
+    reloadAll(keepDraft = true)
+  }
+
+  fun recordExperimentAdherence(experimentId: String, dateIso: String, adhered: Boolean) {
+    val exp = _uiState.value.experiments.firstOrNull { it.id == experimentId } ?: return
+    val nextMap = exp.manualAdherenceByDate + (dateIso to adhered)
+    repository.saveExperiment(exp.copy(manualAdherenceByDate = nextMap))
+    reloadAll(keepDraft = true)
+  }
+
+  fun applyExperimentAssignmentToDraft(experimentId: String, date: LocalDate) {
+    val exp = _uiState.value.experiments.firstOrNull { it.id == experimentId } ?: return
+    val assign = exp.assignmentForDate(date) ?: return
+    val valueToApply =
+      when {
+        assign == 'B' && exp.interventionRawValueB.isNotBlank() -> exp.interventionRawValueB
+        assign == 'A' && exp.controlRawValueA.isNotBlank() -> exp.controlRawValueA
+        else -> null
+      }
+    if (valueToApply != null) {
+      val existing = _uiState.value.entriesByDate[date.toString()]
+      if (_uiState.value.selectedDate != date) {
+        selectDate(date)
+      }
+      _uiState.update { current ->
+        current.copy(
+          isEditingExisting = existing != null,
+          draftValues = current.draftValues + (exp.leverCriterionId to valueToApply),
+        )
+      }
+    }
+    recordExperimentAdherence(experimentId, date.toString(), true)
+  }
+
+  fun deleteExperiment(experimentId: String) {
+    repository.deleteExperiment(experimentId)
+    reloadAll(keepDraft = true)
+  }
+
+  fun refreshPassiveCapabilities() {
+    val caps = PassiveCollectorManager.getCapabilitiesStatus(getApplication())
+    _uiState.update { it.copy(passiveCapabilities = caps) }
+  }
+
+  fun onAppResumed(onAutoSynced: (String) -> Unit = {}) {
+    val prevCaps = _uiState.value.passiveCapabilities
+    val newCaps = PassiveCollectorManager.getCapabilitiesStatus(getApplication())
+    _uiState.update { it.copy(passiveCapabilities = newCaps) }
+    val gainedPermission =
+      prevCaps != null &&
+        ((!prevCaps.usageAccessGranted && newCaps.usageAccessGranted) ||
+          newCaps.healthConnectGrantedCount > prevCaps.healthConnectGrantedCount)
+    if (gainedPermission && _uiState.value.isFormVisible && !_uiState.value.isSyncingPassive) {
+      syncPassiveSensorsForSelectedDate(onAutoSynced)
+    }
+  }
+
+  fun onHealthPermissionsUpdated(onAutoSynced: (String) -> Unit = {}) {
+    onAppResumed(onAutoSynced)
+  }
+
+  fun setWeatherCityPreset(cityId: String?) {
+    PassiveCollectorManager.setSelectedWeatherCity(getApplication(), cityId)
+    refreshPassiveCapabilities()
+  }
+
+  fun syncPassiveSensorsForSelectedDate(onResult: (String) -> Unit = {}) {
+    val targetDate = _uiState.value.selectedDate
+    viewModelScope.launch {
+      _uiState.update { it.copy(isSyncingPassive = true, lastPassiveSyncMessage = null) }
+      val res = PassiveCollectorManager.collectForDate(getApplication(), targetDate)
+      if (res.sensorCountUsed > 0) {
+        sessionPassiveSensorCount = maxOf(sessionPassiveSensorCount, res.sensorCountUsed)
+      }
+      val declinedIds = prefs.getStringSet(KEY_DECLINED_PASSIVE_CRITERIA, emptySet()).orEmpty()
+      val caps = PassiveCollectorManager.getCapabilitiesStatus(getApplication())
+
+      var planResult: PassiveMergePlan? = null
+      _uiState.update { current ->
+        if (current.selectedDate != targetDate) {
+          return@update current.copy(passiveCapabilities = caps, isSyncingPassive = false)
+        }
+        val plan =
+          CriterionSmartDefaults.planPassiveMerge(
+            criteria = current.criteria,
+            currentDraft = current.draftValues,
+            suggestedValues = res.suggestedValues,
+            sourcesById = res.sourcesByCriterionId,
+            declinedUntrackedIds = declinedIds,
+          )
+        planResult = plan
+
+        val nextDraft = current.draftValues.toMutableMap()
+        nextDraft.putAll(plan.autoFilledValues)
+        val nextBadges = current.passiveSourceBadgesForDraft.toMutableMap()
+        nextBadges.putAll(plan.autoFilledBadges)
+        val nextConflicts = current.passiveConflictSuggestionsForDraft.toMutableMap()
+        plan.conflicts.forEach { (id, sug) -> nextConflicts[id] = sug }
+        plan.autoFilledValues.keys.forEach { id -> nextConflicts.remove(id) }
+
+        current.copy(
+          draftValues = nextDraft,
+          passiveCapabilities = caps,
+          passiveSourceBadgesForDraft = nextBadges,
+          passiveConflictSuggestionsForDraft = nextConflicts,
+          pendingUntrackedPassiveProposal = plan.untrackedProposals,
+          isSyncingPassive = false,
+          lastPassiveSyncMessage = buildPassiveSyncSummary(res.diagnosticsMessage, plan),
+        )
+      }
+      val finalMessage =
+        planResult?.let { buildPassiveSyncSummary(res.diagnosticsMessage, it) }
+          ?: res.diagnosticsMessage
+      onResult(finalMessage)
+    }
+  }
+
+  private fun buildPassiveSyncSummary(baseMessage: String, plan: PassiveMergePlan): String {
+    if (
+      plan.autoFilledValues.isEmpty() &&
+        plan.conflicts.isEmpty() &&
+        plan.untrackedProposals.isEmpty()
+    ) {
+      return baseMessage
+    }
+    val parts = mutableListOf<String>()
+    if (plan.autoFilledValues.isNotEmpty()) {
+      parts.add("${plan.autoFilledValues.size} champ(s) vide(s) complété(s)")
+    }
+    if (plan.conflicts.isNotEmpty()) {
+      parts.add("${plan.conflicts.size} suggestion(s) de remplacement")
+    }
+    if (plan.untrackedProposals.isNotEmpty()) {
+      parts.add("${plan.untrackedProposals.size} nouveau(x) critère(s) proposé(s)")
+    }
+    return parts.joinToString(" · ") + "."
+  }
+
+  fun acceptPassiveConflictSuggestion(criterionId: String) {
+    val suggestion = _uiState.value.passiveConflictSuggestionsForDraft[criterionId] ?: return
+    recordFormInteraction()
+    _uiState.update { current ->
+      current.copy(
+        draftValues = current.draftValues + (criterionId to suggestion.rawValue),
+        passiveSourceBadgesForDraft =
+          current.passiveSourceBadgesForDraft + (criterionId to suggestion.source),
+        passiveConflictSuggestionsForDraft =
+          current.passiveConflictSuggestionsForDraft - criterionId,
+      )
+    }
+  }
+
+  fun dismissPassiveConflictSuggestion(criterionId: String) {
+    _uiState.update { current ->
+      current.copy(
+        passiveConflictSuggestionsForDraft =
+          current.passiveConflictSuggestionsForDraft - criterionId
+      )
+    }
+  }
+
+  fun acceptUntrackedPassiveProposal() {
+    val proposals = _uiState.value.pendingUntrackedPassiveProposal
+    if (proposals.isEmpty()) return
+    val state = _uiState.value
+    val declined = prefs.getStringSet(KEY_DECLINED_PASSIVE_CRITERIA, emptySet()).orEmpty()
+    val updatedDeclined = declined - proposals.keys
+    prefs.edit().putStringSet(KEY_DECLINED_PASSIVE_CRITERIA, updatedDeclined).apply()
+
+    proposals.keys.forEach { critId ->
+      repository.updateTrackingMode(
+        critId,
+        TrackingMode.OPTIONAL,
+        state.delimiter,
+        state.includeMetadataInCsv,
+      )
+    }
+    _uiState.update { current ->
+      val nextDraft = current.draftValues.toMutableMap()
+      val nextBadges = current.passiveSourceBadgesForDraft.toMutableMap()
+      proposals.forEach { (id, sug) ->
+        if (nextDraft[id].isNullOrBlank()) {
+          nextDraft[id] = sug.rawValue
+          nextBadges[id] = sug.source
+        }
+      }
+      current.copy(
+        draftValues = nextDraft,
+        passiveSourceBadgesForDraft = nextBadges,
+        pendingUntrackedPassiveProposal = emptyMap(),
+      )
+    }
+    reloadAll(keepDraft = true)
+  }
+
+  fun declineUntrackedPassiveProposal() {
+    val proposals = _uiState.value.pendingUntrackedPassiveProposal
+    if (proposals.isEmpty()) return
+    val declined = prefs.getStringSet(KEY_DECLINED_PASSIVE_CRITERIA, emptySet()).orEmpty()
+    prefs.edit().putStringSet(KEY_DECLINED_PASSIVE_CRITERIA, declined + proposals.keys).apply()
+    _uiState.update { it.copy(pendingUntrackedPassiveProposal = emptyMap()) }
+  }
+
+  fun setAnalysisTarget(criterionId: String) {
+    _uiState.update { it.copy(analysisTargetId = criterionId) }
+    refreshRegressionAnalysis()
+  }
+
+  fun setAnalysisGoal(goal: OptimizationGoal) {
+    _uiState.update { it.copy(analysisGoal = goal) }
+    refreshRegressionAnalysis()
+  }
+
+  fun importCsvContent(csvContent: String): Int {
+    val state = _uiState.value
+    val count = repository.importCsv(csvContent, state.delimiter, state.includeMetadataInCsv)
+    if (count > 0) reloadAll(keepDraft = false)
+    return count
+  }
+
+  fun loadDemoData90Days() {
+    val today = LocalDate.now()
+    val demoEntries = DemoDataGenerator.generate90Days(today)
+    val demoExps = DemoDataGenerator.generateDemoExperiments(today)
+    val state = _uiState.value
+    repository.loadDemoEntries(
+      entries = demoEntries,
+      trackingModesToUpdate = DemoDataGenerator.trackingModesForDemo,
+      demoExperiments = demoExps,
+      delimiter = state.delimiter,
+      includeMetadata = state.includeMetadataInCsv,
+    )
+    reloadAll(keepDraft = false)
+  }
+
+  fun clearAllEntries() {
+    val state = _uiState.value
+    repository.clearAllEntries(state.delimiter, state.includeMetadataInCsv)
+    reloadAll(keepDraft = false)
+  }
+
+  fun prepareShareFile(): File =
+    repository.prepareShareFile(_uiState.value.delimiter, _uiState.value.includeMetadataInCsv)
+
+  companion object {
+    private const val PREFS_NAME = "journal_prefs"
+    private const val KEY_ANTI_BIAS_ORDER = "anti_bias_order"
+    private const val KEY_CSV_DELIMITER = "csv_delimiter"
+    private const val KEY_CSV_INCLUDE_METADATA = "csv_include_metadata"
+    private const val KEY_DECLINED_PASSIVE_CRITERIA = "declined_passive_criteria"
+  }
+}
