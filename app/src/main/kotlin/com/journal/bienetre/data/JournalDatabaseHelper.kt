@@ -14,6 +14,7 @@ import com.journal.bienetre.model.EntryDraft
 import com.journal.bienetre.model.EntryMetadata
 import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.ExperimentStatus
+import com.journal.bienetre.model.LifeMilestone
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.TrackingMode
 
@@ -61,7 +62,8 @@ class JournalDatabaseHelper(
         submit_minutes_of_day INTEGER NOT NULL DEFAULT -1,
         order_counterbalanced INTEGER NOT NULL DEFAULT 0,
         passive_sensor_count INTEGER NOT NULL DEFAULT 0,
-        entry_mode TEXT NOT NULL DEFAULT 'full'
+        entry_mode TEXT NOT NULL DEFAULT 'full',
+        is_atypical INTEGER NOT NULL DEFAULT 0
       )
       """.trimIndent()
     )
@@ -106,6 +108,16 @@ class JournalDatabaseHelper(
         date TEXT PRIMARY KEY,
         json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+      )
+      """.trimIndent()
+    )
+
+    db.execSQL(
+      """
+      CREATE TABLE milestones (
+        date TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        created_at INTEGER NOT NULL
       )
       """.trimIndent()
     )
@@ -244,6 +256,25 @@ class JournalDatabaseHelper(
       }
     }
     if (oldVersion < 8) {
+      for (criterion in DefaultCriteriaCatalog.all) {
+        insertCriterion(db, criterion, conflictIgnore = true)
+      }
+    }
+    if (oldVersion < 9) {
+      db.execSQL("ALTER TABLE daily_entries ADD COLUMN is_atypical INTEGER NOT NULL DEFAULT 0")
+    }
+    if (oldVersion < 10) {
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS milestones (
+          date TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        )
+        """.trimIndent()
+      )
+    }
+    if (oldVersion < 11) {
       for (criterion in DefaultCriteriaCatalog.all) {
         insertCriterion(db, criterion, conflictIgnore = true)
       }
@@ -455,7 +486,7 @@ class JournalDatabaseHelper(
       """
       SELECT date, comment, updated_at, submitted_at, active_duration_ms, interaction_count,
              edit_count, retrospective_delay_h, submit_minutes_of_day, order_counterbalanced,
-             passive_sensor_count, entry_mode
+             passive_sensor_count, entry_mode, is_atypical
       FROM daily_entries
       ORDER BY date DESC
       """.trimIndent(),
@@ -476,6 +507,7 @@ class JournalDatabaseHelper(
             orderCounterbalanced = cursor.getInt(9) == 1,
             passiveSensorCount = cursor.getInt(10),
             entryMode = EntryMode.fromWire(cursor.getString(11)),
+            isAtypical = cursor.getInt(12) == 1,
           )
         entries.add(
           DailyEntry(
@@ -531,6 +563,7 @@ class JournalDatabaseHelper(
       db.delete("daily_values", null, null)
       db.delete("daily_entries", null, null)
       db.delete("drafts", null, null)
+      db.delete("milestones", null, null)
       db.setTransactionSuccessful()
     } finally {
       db.endTransaction()
@@ -604,6 +637,7 @@ class JournalDatabaseHelper(
     entries: List<DailyEntry>,
     trackingModesToUpdate: Map<String, TrackingMode>,
     demoExperiments: List<NOf1Experiment>,
+    demoMilestones: List<LifeMilestone> = emptyList(),
   ) {
     val db = writableDatabase
     db.beginTransaction()
@@ -612,6 +646,7 @@ class JournalDatabaseHelper(
       db.delete("daily_values", null, null)
       db.delete("daily_entries", null, null)
       db.delete("n_of_1_experiments", null, null)
+      db.delete("milestones", null, null)
       db.delete("criteria", null, null)
       for (criterion in DefaultCriteriaCatalog.all) {
         insertCriterion(db, criterion, conflictIgnore = false)
@@ -644,6 +679,15 @@ class JournalDatabaseHelper(
           }
         db.insertWithOnConflict("n_of_1_experiments", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
       }
+      for (ms in demoMilestones) {
+        val cv =
+          ContentValues().apply {
+            put("date", ms.date)
+            put("title", ms.title.trim())
+            put("created_at", ms.createdAt)
+          }
+        db.insertWithOnConflict("milestones", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+      }
       db.setTransactionSuccessful()
     } finally {
       db.endTransaction()
@@ -666,6 +710,7 @@ class JournalDatabaseHelper(
         put("order_counterbalanced", if (meta.orderCounterbalanced) 1 else 0)
         put("passive_sensor_count", meta.passiveSensorCount)
         put("entry_mode", meta.entryMode.wireValue)
+        put("is_atypical", if (meta.isAtypical) 1 else 0)
       }
     db.insertWithOnConflict("daily_entries", null, entryValues, SQLiteDatabase.CONFLICT_REPLACE)
 
@@ -801,6 +846,44 @@ class JournalDatabaseHelper(
     }
   }
 
+  fun getAllMilestones(): List<LifeMilestone> {
+    val db = readableDatabase
+    val list = mutableListOf<LifeMilestone>()
+    db.rawQuery(
+      "SELECT date, title, created_at FROM milestones ORDER BY date DESC",
+      null,
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        list.add(
+          LifeMilestone(
+            date = cursor.getString(0),
+            title = cursor.getString(1),
+            createdAt = cursor.getLong(2),
+          )
+        )
+      }
+    }
+    return list
+  }
+
+  fun saveMilestone(milestone: LifeMilestone) {
+    val cleanTitle = milestone.title.trim()
+    if (cleanTitle.isEmpty()) return
+    val db = writableDatabase
+    val cv =
+      ContentValues().apply {
+        put("date", milestone.date)
+        put("title", cleanTitle)
+        put("created_at", milestone.createdAt)
+      }
+    db.insertWithOnConflict("milestones", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+  }
+
+  fun deleteMilestone(date: String) {
+    val db = writableDatabase
+    db.delete("milestones", "date = ?", arrayOf(date))
+  }
+
   private fun formatAdherenceMap(map: Map<String, Boolean>): String =
     map.entries
       .sortedBy { it.key }
@@ -823,6 +906,6 @@ class JournalDatabaseHelper(
   companion object {
     const val REAL_DB_NAME = "journal_bien_etre.db"
     const val DEMO_DB_NAME = "journal_bien_etre_demo.db"
-    private const val DB_VERSION = 8
+    private const val DB_VERSION = 11
   }
 }

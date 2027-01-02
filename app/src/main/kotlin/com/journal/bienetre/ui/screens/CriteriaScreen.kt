@@ -47,6 +47,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -129,6 +130,7 @@ fun CriteriaScreen(
   onReorderCriteria: (List<String>) -> Unit = {},
   onApplyStarterProfile: (SurveyStarterProfile) -> Unit = {},
   onResolveRedundancyWarning: (SurveyRedundancyWarning) -> Unit = {},
+  onTogglePlannedMissingness: () -> Unit = {},
   onAddCustomCriterion: (String, String, String, String, TrackingMode, CriterionValueType, String, CausalRole, String) -> Unit,
   onDeleteCustomCriterion: (String) -> Unit,
   onShowMessage: (String) -> Unit = {},
@@ -206,7 +208,8 @@ fun CriteriaScreen(
   }
 
   val requiredCount = uiState.requiredCriteria.size
-  val optionalCount = uiState.optionalCriteria.size
+  val optionalCount = uiState.allOptionalCriteria.size.takeIf { it > 0 }
+    ?: uiState.criteria.count { it.trackingMode == TrackingMode.OPTIONAL }
   val trackedCount = requiredCount + optionalCount
 
   if (showAddDialog) {
@@ -261,7 +264,10 @@ fun CriteriaScreen(
   criterionPendingDelete?.let { crit ->
     val savedValuesCount =
       remember(uiState.entriesByDate, crit.id) {
-        uiState.entriesByDate.values.count { !it.values[crit.id].isNullOrBlank() }
+        uiState.entriesByDate.values.count {
+          val raw = it.values[crit.id]
+          !raw.isNullOrBlank() && !com.journal.bienetre.model.ValueFormatters.isUnknownMarker(raw)
+        }
       }
     val lossText =
       when {
@@ -411,6 +417,49 @@ fun CriteriaScreen(
         }
       }
 
+      // Lot 2 #5: Planned Missingness switch (activatable from >= 4 optional criteria)
+      item(key = "planned_missingness_switch") {
+        val canEnableRotation = optionalCount >= 4 || uiState.plannedMissingnessEnabled
+        Card(
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = "Rotation douce des facultatifs (2 / jour)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+              )
+              Text(
+                text =
+                  if (optionalCount >= 4) {
+                    "Propose 2 facultatifs par jour (couverture équilibrée sur 14 j, zéro biais MNAR)."
+                  } else {
+                    "Activable dès 4 critères facultatifs ($optionalCount / 4 actuellement)."
+                  },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Switch(
+              checked = uiState.plannedMissingnessEnabled && optionalCount >= 4,
+              enabled = canEnableRotation,
+              onCheckedChange = {
+                performSelectionHaptic(view)
+                onTogglePlannedMissingness()
+              },
+            )
+          }
+        }
+      }
+
       item(key = "starter_profiles") {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
           Text(
@@ -422,7 +471,8 @@ fun CriteriaScreen(
           LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(SurveyScienceCatalog.starterProfiles, key = { it.id }) { profile ->
               val currentReq = uiState.requiredCriteria.map { it.id }.toSet()
-              val currentOpt = uiState.optionalCriteria.map { it.id }.toSet()
+              val currentOpt =
+                uiState.criteria.filter { it.trackingMode == TrackingMode.OPTIONAL }.map { it.id }.toSet()
               val isActive =
                 currentReq == profile.requiredIds.toSet() &&
                   currentOpt == profile.optionalIds.toSet()

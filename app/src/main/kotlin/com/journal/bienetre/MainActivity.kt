@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.journal.bienetre.model.DailyFormFlowLogic
 import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.Sprint3ZeroFrictionLogic
 import com.journal.bienetre.notifications.DailyReminderManager
@@ -239,9 +240,15 @@ fun JournalApp(
         val after = viewModel.uiState.value
         val skipId =
           if (expressLaunchRequest.prefilledScore != null) "satisfaction" else null
+        val expressOrdered =
+          DailyFormFlowLogic.computeExpressOrderedCriteria(
+            list = after.requiredCriteria,
+            date = after.selectedDate,
+            frozenOrderIds = after.currentFrozenOrderIds,
+          )
         expressStartIndex =
           Sprint3ZeroFrictionLogic.resolveExpressStartIndex(
-            requiredCriteria = after.requiredCriteria,
+            requiredCriteria = expressOrdered,
             draftValues = after.draftValues,
             skipCriterionId = skipId,
           )
@@ -380,7 +387,7 @@ fun JournalApp(
       title = { Text("Données de santé locales") },
       text = {
         Text(
-          "Journal Bien-Être peut importer votre durée de sommeil, vos pas, vos séances de sport et votre fréquence cardiaque au repos depuis Health Connect afin d'éviter la saisie manuelle et réduire les biais de rappel. Toutes ces données restent exclusivement stockées sur votre appareil (SQLite & CSV locaux) et ne sont jamais envoyées sur un serveur."
+          "Journal Bien-Être peut importer votre durée de sommeil, vos pas, vos séances de sport, votre fréquence cardiaque au repos et votre variabilité cardiaque (VFC) depuis Health Connect afin d'éviter la saisie manuelle et réduire les biais de rappel. Toutes ces données restent exclusivement stockées sur votre appareil (SQLite & CSV locaux) et ne sont jamais envoyées sur un serveur."
         )
       },
       confirmButton = {
@@ -463,6 +470,7 @@ fun JournalApp(
               onSetRawValue = viewModel::setRawValue,
               onClearValue = viewModel::clearValue,
               onSetComment = viewModel::setComment,
+              onToggleAtypical = viewModel::toggleDraftAtypical,
               onFlagMissingRequired = viewModel::flagMissingRequiredFields,
               onSaveEntry = { viewModel.saveCurrentEntry() },
               onStartEditing = viewModel::startEditingExisting,
@@ -474,6 +482,14 @@ fun JournalApp(
                     viewModel.restoreDeletedEntry(deleted)
                   }
                 }
+              },
+              onSaveMilestone = { dateIso, title ->
+                viewModel.saveMilestone(dateIso, title)
+                showMessage("Jalon « $title » enregistré")
+              },
+              onDeleteMilestone = { dateIso ->
+                viewModel.deleteMilestone(dateIso)
+                showMessage("Jalon retiré")
               },
               onOpenCriteriaTab = {
                 criteriaOpenedFromToday = true
@@ -510,9 +526,15 @@ fun JournalApp(
               onDismissCatchUpBanner = viewModel::dismissCatchUpBanner,
               onDismissSaveClosure = viewModel::dismissSaveClosure,
               onOpenExpressMode = {
+                val expressOrdered =
+                  DailyFormFlowLogic.computeExpressOrderedCriteria(
+                    list = uiState.requiredCriteria,
+                    date = uiState.selectedDate,
+                    frozenOrderIds = uiState.currentFrozenOrderIds,
+                  )
                 expressStartIndex =
                   Sprint3ZeroFrictionLogic.resolveExpressStartIndex(
-                    requiredCriteria = uiState.requiredCriteria,
+                    requiredCriteria = expressOrdered,
                     draftValues = uiState.draftValues,
                   )
                 expressEntryMode = EntryMode.EXPRESS
@@ -603,6 +625,10 @@ fun JournalApp(
                     onSetReminderEnabled = viewModel::setReminderEnabled,
                     onSetReminderManualTime = viewModel::setReminderManualTime,
                     onTriggerPreviewReminder = viewModel::triggerPreviewReminderNotification,
+                    onSetMorningSleepReminderEnabled = viewModel::setMorningSleepReminderEnabled,
+                    onSetMorningSleepReminderMinutes = viewModel::setMorningSleepReminderMinutes,
+                    onTriggerPreviewMorningSleepReminder =
+                      viewModel::triggerPreviewMorningSleepReminder,
                     onSetWeeklyDigestEnabled = viewModel::setWeeklyDigestEnabled,
                     onTriggerPreviewWeeklyDigest = viewModel::triggerPreviewWeeklyDigest,
                     onSetAutoBackupEnabled = viewModel::setAutoBackupEnabled,
@@ -654,6 +680,7 @@ fun JournalApp(
                       viewModel.resolveRedundancyWarning(warning)
                       showMessage("Sondage simplifié : ${warning.recommendedActionLabel}")
                     },
+                    onTogglePlannedMissingness = viewModel::togglePlannedMissingness,
                     onAddCustomCriterion = { label, category, low, high, mode, valueType, unit, role, prompt ->
                       viewModel.addCustomCriterion(
                         label = label,

@@ -10,11 +10,14 @@ import java.text.Normalizer
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
@@ -27,7 +30,25 @@ import kotlin.random.Random
 internal object SurpriseAndNOf1Engine {
 
   private val combiningMarks = Regex("\\p{InCombiningDiacriticalMarks}+")
+  private val clauseSplitRegex = Regex("[,.;:!?/\\n()]+")
   private val wordSplitRegex = Regex("[^a-z]+")
+
+  private val negationCues =
+    setOf("pas", "sans", "aucun", "aucune", "zero", "evite", "eviter", "evitee", "evites", "non")
+
+  private val negationBridgeWords =
+    setOf(
+      "de", "du", "des", "la", "le", "les", "un", "une", "au", "aux",
+      "mon", "ma", "mes", "son", "sa", "ses", "eu", "pris", "fait", "bu", "ete", "trop",
+    )
+
+  private val invariantPluralWords =
+    setOf(
+      "temps", "stress", "repos", "corps", "repas", "mois", "fois", "bois", "poids", "biais",
+      "succes", "progres", "exces", "acces", "proces", "abus", "plus", "tous", "vous", "nous",
+      "sans", "dans", "vers", "tres", "apres", "prix", "voix", "choix", "toux", "paix", "noix",
+      "croix", "doux", "faux", "mieux", "vieux", "yeux", "jeux", "maux",
+    )
 
   private val frenchStopwords =
     setOf(
@@ -77,6 +98,7 @@ internal object SurpriseAndNOf1Engine {
       criteria
         .flatMap { normalizeAscii(it.label).split(wordSplitRegex) }
         .filter { it.length >= 4 }
+        .flatMap { w -> listOf(w, stemFrenchToken(w)) }
         .toSet()
 
     val surprises =
@@ -115,7 +137,13 @@ internal object SurpriseAndNOf1Engine {
       for (idx in 0 until (tokens.size - 1)) {
         val w1 = tokens[idx]
         val w2 = tokens[idx + 1]
-        if (w1.length >= 4 && w2.length >= 4 && w1 != w2) {
+        if (
+          w1.length >= 4 &&
+            w2.length >= 4 &&
+            w1 != w2 &&
+            !w1.startsWith("sans_") &&
+            !w2.startsWith("sans_")
+        ) {
           termsInDoc.add("$w1 $w2")
         }
       }
@@ -132,7 +160,12 @@ internal object SurpriseAndNOf1Engine {
           val sumZ = occ.sumOf { it.first }
           val meanZ = occ.map { it.first }.average()
           val score = sumZ / sqrt(occ.size + 2.0)
-          val prettyTerm = term.replaceFirstChar { it.titlecase(Locale.FRENCH) }
+          val prettyTerm =
+            if (term.startsWith("sans_")) {
+              "Sans ${term.removePrefix("sans_")}"
+            } else {
+              term.replaceFirstChar { it.titlecase(Locale.FRENCH) }
+            }
           val suggestedType =
             if (term in setOf("marche", "lecture", "meditation", "cuisine", "musique", "sieste", "ecrans", "reunions")) {
               CriterionValueType.BOOLEAN
@@ -165,7 +198,12 @@ internal object SurpriseAndNOf1Engine {
     )
   }
 
-  private fun tokenizeFrenchWords(raw: String, excludedLabelWords: Set<String>): List<String> {
+  /**
+   * Lot 3 #12: French tokenizer with 1-2 word negation window (`pas de sport` -> `sans_sport`,
+   * `sans cafe` -> `sans_cafe`) scoped per punctuation clause, plus lightweight French stemming
+   * (plural -s/-x removal and -er/-ee/-ees/-es consolidation on stems >= 5 chars).
+   */
+  internal fun tokenizeFrenchWords(raw: String, excludedLabelWords: Set<String> = emptySet()): List<String> {
     val ascii =
       normalizeAscii(raw)
         .replace("l'", " ")
@@ -177,17 +215,78 @@ internal object SurpriseAndNOf1Engine {
         .replace("c'", " ")
         .replace("m'", " ")
         .replace("t'", " ")
-    return ascii
-      .split(wordSplitRegex)
-      .filter { w ->
-        w.length >= 4 &&
-          w !in frenchStopwords &&
-          w !in excludedLabelWords &&
-          !(w.length >= 6 && w.dropLast(1) in activeStemExcluded)
+
+    val result = mutableListOf<String>()
+    val clauses = ascii.split(clauseSplitRegex)
+    for (clause in clauses) {
+      val words = clause.split(wordSplitRegex).filter { it.isNotEmpty() }
+      var negWindow = 0
+      for (word in words) {
+        if (word in negationCues) {
+          negWindow = 2
+          continue
+        }
+        if (negWindow > 0) {
+          if (word in negationBridgeWords || word.length < 4) {
+            negWindow--
+            continue
+          }
+          val stemmed = stemFrenchToken(word)
+          negWindow = 0
+          if (
+            stemmed.length >= 4 &&
+              word !in frenchStopwords &&
+              stemmed !in frenchStopwords
+          ) {
+            result.add("sans_$stemmed")
+          }
+          continue
+        }
+        if (word.length < 4 || word in frenchStopwords) continue
+        val stemmed = stemFrenchToken(word)
+        if (
+          stemmed.length >= 4 &&
+            stemmed !in frenchStopwords &&
+            word !in excludedLabelWords &&
+            stemmed !in excludedLabelWords
+        ) {
+          result.add(stemmed)
+        }
       }
+    }
+    return result
   }
 
-  private val activeStemExcluded = frenchStopwords
+  /**
+   * Lightweight pure-Kotlin French stemmer: strips plurals (-s/-x) and consolidates -er/-ee/-ees/-es
+   * forms on stems of >= 5 characters so e.g. `migraine`/`migraines` and `marcher`/`marche`/`marchee`
+   * aggregate cleanly instead of fragmenting below the occurrence threshold.
+   */
+  internal fun stemFrenchToken(raw: String): String {
+    if (raw.length < 5 || raw in invariantPluralWords) return raw
+    var w = raw
+    // 1. Strip plural -x / -s when safe
+    w =
+      when {
+        w.endsWith("eaux") && w.length >= 6 -> w.dropLast(1)
+        w.endsWith("oux") && w.length >= 6 -> w.dropLast(1)
+        w.endsWith("s") && !w.endsWith("ss") && w.length >= 5 -> w.dropLast(1)
+        else -> w
+      }
+    if (w in invariantPluralWords) return w
+    // 2. Group -er / -ee / -e endings on stems >= 5 letters
+    val stem =
+      when {
+        w.endsWith("er") && w.length >= 7 -> w.dropLast(2)
+        w.endsWith("ee") && w.length >= 7 -> w.dropLast(2)
+        w.endsWith("e") && w.length >= 6 -> w.dropLast(1)
+        else -> null
+      }
+    if (stem != null && stem.length >= 5) {
+      return if (stem.endsWith("ss")) stem else "${stem}e"
+    }
+    return w
+  }
 
   private fun normalizeAscii(raw: String): String {
     val decomposed = Normalizer.normalize(raw.trim(), Normalizer.Form.NFD)
@@ -228,12 +327,22 @@ internal object SurpriseAndNOf1Engine {
     features.forEachIndexed { idx, feat ->
       when (feat.role) {
         TabularAnalyticsEngine.FeatureRole.CONTROL_WEEKEND -> {
-          val w = if (isWeekend) 1.0 else 0.0
+          val w =
+            when (feat.key) {
+              "ctrl_monday" -> if (date.dayOfWeek == DayOfWeek.MONDAY) 1.0 else 0.0
+              "ctrl_friday" -> if (date.dayOfWeek == DayOfWeek.FRIDAY) 1.0 else 0.0
+              else -> if (isWeekend) 1.0 else 0.0
+            }
           zVecBaseline[idx] = ((w - feat.meanW) / feat.stdW) * sqrt(feat.coverage)
         }
         TabularAnalyticsEngine.FeatureRole.CONTROL_TREND -> {
-          // Today is at the leading edge (+1)
-          zVecBaseline[idx] = ((1.0 - feat.meanW) / feat.stdW) * sqrt(feat.coverage)
+          val valToday =
+            when (feat.key) {
+              "ctrl_season_sin" -> sin(2.0 * PI * (date.dayOfYear - 1).toDouble() / 365.25)
+              "ctrl_season_cos" -> cos(2.0 * PI * (date.dayOfYear - 1).toDouble() / 365.25)
+              else -> 1.0 // Today is at the leading edge (+1)
+            }
+          zVecBaseline[idx] = ((valToday - feat.meanW) / feat.stdW) * sqrt(feat.coverage)
         }
         TabularAnalyticsEngine.FeatureRole.CONTROL_AR1 -> {
           val prevY =
@@ -453,11 +562,32 @@ internal object SurpriseAndNOf1Engine {
       else -> raw
     }
 
-  // --- Pilier 6b : Protocole N-of-1 contrebalancé & Test de permutation exact ---
-  fun generateCounterbalancedSchedule(durationDays: Int = 14, seed: Long = 1337L): String {
+  // --- Pilier 6b : Protocole N-of-1 contrebalancé & Test de permutation intra-blocs ---
+  private val inertiaLeverIds =
+    setOf("duree_sommeil", "heure_coucher", "cafeine_tardive", "duree_sport")
+
+  fun requiresTwoDayBlocks(leverCriterionId: String, outcomeLagDays: Int): Boolean =
+    outcomeLagDays > 0 || leverCriterionId in inertiaLeverIds
+
+  fun generateCounterbalancedSchedule(
+    durationDays: Int = 14,
+    seed: Long = 1337L,
+    blockSize: Int = 1,
+  ): String {
     val rng = Random(seed)
     val sb = StringBuilder()
     var remaining = durationDays
+    val armSize = blockSize.coerceIn(1, 2)
+    if (armSize == 2) {
+      while (remaining >= 4) {
+        sb.append(if (rng.nextBoolean()) "AABB" else "BBAA")
+        remaining -= 4
+      }
+      if (remaining == 3) {
+        sb.append(if (rng.nextBoolean()) "AAB" else "BBA")
+        remaining = 0
+      }
+    }
     while (remaining >= 2) {
       sb.append(if (rng.nextBoolean()) "AB" else "BA")
       remaining -= 2
@@ -466,6 +596,45 @@ internal object SurpriseAndNOf1Engine {
       sb.append(if (rng.nextBoolean()) 'A' else 'B')
     }
     return sb.toString()
+  }
+
+  /**
+   * Detects whether a counterbalanced schedule uses 2-day arms (`AABB`/`BBAA`, returning 2)
+   * or 1-day arms (`AB`/`BA`, returning 1).
+   */
+  fun inferBlockArmSize(schedule: String): Int {
+    if (schedule.length < 4) return 1
+    var fourDayBlocks = 0
+    var idx = 0
+    while (idx + 4 <= schedule.length) {
+      val chunk = schedule.substring(idx, idx + 4)
+      if (chunk == "AABB" || chunk == "BBAA") {
+        fourDayBlocks++
+      } else {
+        return 1
+      }
+      idx += 4
+    }
+    return if (fourDayBlocks >= 1) 2 else 1
+  }
+
+  /**
+   * Only auto-fills the daily draft when the lever is BOOLEAN (where "Fait" unambiguously equals
+   * 0 or 1). For durations, clock times, numbers, or scales, users or Health Connect must record
+   * the real observed measurement so theoretical targets do not introduce compliance bias.
+   */
+  fun resolveDraftAutoFillValue(
+    experiment: NOf1Experiment,
+    leverCriterion: Criterion?,
+    date: LocalDate,
+  ): String? {
+    if (leverCriterion?.valueType != CriterionValueType.BOOLEAN) return null
+    val assign = experiment.assignmentForDate(date) ?: return null
+    return when {
+      assign == 'B' && experiment.interventionRawValueB.isNotBlank() -> experiment.interventionRawValueB
+      assign == 'A' && experiment.controlRawValueA.isNotBlank() -> experiment.controlRawValueA
+      else -> null
+    }
   }
 
   fun suggestExperiments(
@@ -575,34 +744,76 @@ internal object SurpriseAndNOf1Engine {
       )
     }
 
-    val valsA = mutableListOf<Double>()
-    val valsB = mutableListOf<Double>()
-    var scheduledDaysObserved = 0
-    var adheredDays = 0
+    data class ObservedProtocolDay(
+      val dayIdx: Int,
+      val assign: Char,
+      val outcomeVal: Double,
+      val isTransitionDay: Boolean,
+    )
+
+    val allObservedDays = mutableListOf<ObservedProtocolDay>()
+    var verifiedDays = 0
+    var verifiedAdhered = 0
 
     for (dayIdx in 0 until experiment.durationDays) {
       val date = start.plusDays(dayIdx.toLong())
       val dateIso = date.toString()
-      val assign = experiment.scheduleAB.getOrNull(dayIdx) ?: continue
+      val assign = experiment.scheduleAB.getOrNull(dayIdx)?.takeIf { it == 'A' || it == 'B' } ?: continue
       val leverEntry = entriesByDate[dateIso]
       val outcomeEntry = entriesByDate[date.plusDays(experiment.outcomeLagDays.toLong()).toString()]
       val outcomeRaw = outcomeEntry?.values?.get(targetCrit.id)
       val outcomeVal = outcomeRaw?.let { ValueFormatters.toScalarOrMinutes(targetCrit.valueType, it) }
 
-      if (leverEntry != null) {
-        scheduledDaysObserved++
-        val autoAdhered = checkAutomaticAdherence(experiment, leverCrit, leverEntry, assign)
-        val adhered = experiment.manualAdherenceByDate[dateIso] ?: autoAdhered ?: true
-        if (adhered) adheredDays++
+      val manualAdhered = experiment.manualAdherenceByDate[dateIso]
+      val autoAdhered = leverEntry?.let { checkAutomaticAdherence(experiment, leverCrit, it, assign) }
+      val verified = manualAdhered ?: autoAdhered
+      if (verified != null) {
+        verifiedDays++
+        if (verified) verifiedAdhered++
       }
 
       if (outcomeVal != null) {
-        if (assign == 'A') valsA.add(outcomeVal) else if (assign == 'B') valsB.add(outcomeVal)
+        val prevAssign = if (dayIdx > 0) experiment.scheduleAB.getOrNull(dayIdx - 1) else null
+        val isTransition = prevAssign != null && prevAssign != assign
+        allObservedDays.add(ObservedProtocolDay(dayIdx, assign, outcomeVal, isTransition))
       }
     }
 
     val adherencePct =
-      if (scheduledDaysObserved == 0) 0 else ((adheredDays.toDouble() / scheduledDaysObserved) * 100.0).roundToInt()
+      if (verifiedDays == 0) 0 else ((verifiedAdhered.toDouble() / verifiedDays) * 100.0).roundToInt()
+
+    val armSize = inferBlockArmSize(experiment.scheduleAB)
+    val blockLen = armSize * 2
+
+    fun computeBlockDifferences(days: List<ObservedProtocolDay>): List<Double> {
+      val byBlock = days.groupBy { it.dayIdx / blockLen }
+      val diffs = mutableListOf<Double>()
+      for (blockId in byBlock.keys.sorted()) {
+        val blockDays = byBlock[blockId].orEmpty()
+        val aVals = blockDays.filter { it.assign == 'A' }.map { it.outcomeVal }
+        val bVals = blockDays.filter { it.assign == 'B' }.map { it.outcomeVal }
+        if (aVals.isNotEmpty() && bVals.isNotEmpty()) {
+          diffs.add(bVals.average() - aVals.average())
+        }
+      }
+      return diffs
+    }
+
+    // For 2-day inertia blocks (AABB/BBAA), exclude 1st transition day (implicit washout)
+    // when enough post-washout days and complete blocks are observed.
+    val washoutCandidateDays = allObservedDays.filter { !it.isTransitionDay }
+    val washoutA = washoutCandidateDays.count { it.assign == 'A' }
+    val washoutB = washoutCandidateDays.count { it.assign == 'B' }
+    val washoutBlockDiffs = computeBlockDifferences(washoutCandidateDays)
+    val useWashout =
+      armSize >= 2 && washoutBlockDiffs.size >= 3 && washoutA >= 3 && washoutB >= 3
+
+    val analysisDays = if (useWashout) washoutCandidateDays else allObservedDays
+    val washoutExcludedDays = if (useWashout) allObservedDays.size - analysisDays.size else 0
+    val valsA = analysisDays.filter { it.assign == 'A' }.map { it.outcomeVal }
+    val valsB = analysisDays.filter { it.assign == 'B' }.map { it.outcomeVal }
+    val pairedBlockDiffs =
+      if (useWashout) washoutBlockDiffs else computeBlockDifferences(analysisDays)
 
     val meanA = if (valsA.isNotEmpty()) valsA.average() else null
     val meanB = if (valsB.isNotEmpty()) valsB.average() else null
@@ -612,44 +823,68 @@ internal object SurpriseAndNOf1Engine {
     val diffDisp =
       if (diff != null) String.format(Locale.FRANCE, "%+.2f", diff) else "—"
 
+    val minRequiredBlocks = if (armSize >= 2) 3 else 4
+    val hasEnoughForTest =
+      pairedBlockDiffs.size >= minRequiredBlocks ||
+        (valsA.size >= 4 && valsB.size >= 4 && pairedBlockDiffs.size >= 3)
+
     val pValue =
-      if (valsA.size >= 4 && valsB.size >= 4) {
-        exactOrMonteCarloPermutationPValue(valsA, valsB)
-      } else null
+      when {
+        pairedBlockDiffs.size >= minRequiredBlocks ->
+          exactOrMonteCarloBlockPermutationPValue(pairedBlockDiffs)
+        valsA.size >= 4 && valsB.size >= 4 && pairedBlockDiffs.size >= 3 ->
+          exactOrMonteCarloBlockPermutationPValue(pairedBlockDiffs)
+        valsA.size >= 4 && valsB.size >= 4 ->
+          exactOrMonteCarloPermutationPValue(valsA, valsB)
+        else -> null
+      }
 
     val confidencePct =
       if (pValue != null) ((1.0 - pValue / 2.0) * 100.0).roundToInt().coerceIn(50, 99) else 0
     val meaningful = pValue != null && pValue <= 0.05
 
-    val verdict =
+    val washoutSuffix =
+      if (washoutExcludedDays > 0) " ($washoutExcludedDays j de transition exclus en washout)." else ""
+    val adherenceNote =
       when {
-        valsA.size < 4 || valsB.size < 4 ->
-          "Collecte en cours (${valsA.size} j A, ${valsB.size} j B). Attendez au moins 4 journées dans chaque groupe pour le test exact."
+        verifiedDays > 0 && adherencePct < 70 ->
+          " Observance vérifiée de $adherencePct % (< 70 %) : l'effet réel peut être dilué en ITT."
+        verifiedDays == 0 && pValue != null ->
+          " Observance non vérifiée automatiquement ou manuellement."
+        else -> ""
+      }
+
+    val baseVerdict =
+      when {
+        pValue == null ->
+          "Collecte en cours (${valsA.size} j A, ${valsB.size} j B, ${pairedBlockDiffs.size} bloc(s) complet(s)). Attendez au moins $minRequiredBlocks blocs A/B complets pour le test intra-blocs."
         meaningful ->
           String.format(
             Locale.FRANCE,
-            "Effet causal probable (p = %.3f exact par permutation) : le protocole B (%s) décale « %s » de %s par rapport à A (%s).",
+            "Effet causal probable (ITT, p = %.3f par permutation intra-blocs sur %d blocs) : le protocole B (%s) décale « %s » de %s par rapport à A (%s).",
             pValue,
+            pairedBlockDiffs.size,
             experiment.interventionLabelB,
             targetLabel,
             diffDisp,
             meanADisp,
           )
-        pValue != null && pValue <= 0.15 ->
+        pValue <= 0.15 ->
           String.format(
             Locale.FRANCE,
-            "Tendance encourageante mais non concluante (p = %.3f, écart %s). Prolongez ou répliquez le test.",
+            "Tendance encourageante en ITT mais non concluante (p = %.3f intra-blocs, écart %s). Prolongez ou répliquez le test.",
             pValue,
             diffDisp,
           )
         else ->
           String.format(
             Locale.FRANCE,
-            "Aucun effet causal net détecté (p = %.2f, écart %s) — la corrélation initiale provenait sans doute d'un biais externe.",
-            pValue ?: 1.0,
+            "Aucun effet causal net détecté en ITT (p = %.2f intra-blocs, écart %s) — la corrélation initiale provenait sans doute d'un biais externe.",
+            pValue,
             diffDisp,
           )
       }
+    val verdict = (baseVerdict + washoutSuffix + adherenceNote).trim()
 
     return NOf1EvaluationResult(
       experiment = experiment,
@@ -667,6 +902,9 @@ internal object SurpriseAndNOf1Engine {
       causalConfidencePercent = confidencePct,
       isStatisticallyMeaningful = meaningful,
       verdictFr = verdict,
+      verifiedAdherenceDays = verifiedDays,
+      washoutExcludedDays = washoutExcludedDays,
+      completeBlocksCount = pairedBlockDiffs.size,
     )
   }
 
@@ -678,6 +916,7 @@ internal object SurpriseAndNOf1Engine {
   ): Boolean? {
     leverCrit ?: return null
     val raw = entry.values[leverCrit.id] ?: return null
+    if (ValueFormatters.isUnknownMarker(raw)) return null
     return when (leverCrit.valueType) {
       CriterionValueType.BOOLEAN -> {
         val target = if (assign == 'B') exp.interventionRawValueB else exp.controlRawValueA
@@ -690,6 +929,46 @@ internal object SurpriseAndNOf1Engine {
       }
       else -> null
     }
+  }
+
+  /**
+   * Exact block-stratified paired sign-flip permutation p-value ("Analyze as you randomize").
+   * For K <= 12 complete blocks with paired differences d_b = mean(Y_{B,b}) - mean(Y_{A,b}),
+   * enumerates all 2^K sign assignments deterministically; for K > 12 falls back to
+   * deterministic 8000-shuffle Monte Carlo. Mechanically cancels slow secular drifts and
+   * week-to-week autocorrelation.
+   */
+  fun exactOrMonteCarloBlockPermutationPValue(blockDifferences: List<Double>): Double {
+    val k = blockDifferences.size
+    if (k == 0) return 1.0
+    val diffs = blockDifferences.toDoubleArray()
+    val obsStat = abs(diffs.sum())
+    if (obsStat <= 1e-12) return 1.0
+
+    if (k <= 12) {
+      val total = 1 shl k
+      var extremeCount = 0
+      for (mask in 0 until total) {
+        var sum = 0.0
+        for (b in 0 until k) {
+          sum += if ((mask and (1 shl b)) != 0) diffs[b] else -diffs[b]
+        }
+        if (abs(sum) >= obsStat - 1e-9) extremeCount++
+      }
+      return (extremeCount.toDouble() / total).coerceIn(1.0 / total, 1.0)
+    }
+
+    val rng = Random(4242)
+    val perms = 8000
+    var extreme = 0
+    repeat(perms) {
+      var sum = 0.0
+      for (b in 0 until k) {
+        sum += if (rng.nextBoolean()) diffs[b] else -diffs[b]
+      }
+      if (abs(sum) >= obsStat - 1e-9) extreme++
+    }
+    return ((extreme + 1.0) / (perms + 1.0)).coerceIn(0.0, 1.0)
   }
 
   /**

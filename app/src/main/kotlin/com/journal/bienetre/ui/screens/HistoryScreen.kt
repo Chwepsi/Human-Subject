@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,11 +61,17 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.journal.bienetre.analytics.HabitEvolutionEngine
 import com.journal.bienetre.model.BenevolentStreakSummary
 import com.journal.bienetre.model.CalendarDayCellState
+import com.journal.bienetre.model.Criterion
+import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.EntryDraft
+import com.journal.bienetre.model.LifeMilestone
+import com.journal.bienetre.model.PersonalQuintileScale
 import com.journal.bienetre.model.Sprint2RegularityLogic
+import com.journal.bienetre.model.ValueFormatters
 import com.journal.bienetre.ui.JournalUiState
 import com.journal.bienetre.ui.theme.scoreContainerColor
 import com.journal.bienetre.ui.theme.scoreOnContainerColor
@@ -97,6 +105,34 @@ fun HistoryScreen(
   var viewMode by rememberSaveable { mutableStateOf(CalendarViewMode.MONTH) }
   var displayedMonthKey by rememberSaveable { mutableStateOf(currentMonth.toString()) }
   var displayedYear by rememberSaveable { mutableIntStateOf(today.year) }
+  var selectedCriterionId by rememberSaveable { mutableStateOf("satisfaction") }
+
+  val selectableCriteria =
+    remember(uiState.analyzableTargets, uiState.criteria) {
+      val base =
+        uiState.analyzableTargets.ifEmpty {
+          uiState.criteria.filter { it.valueType.isQuantitative }
+        }
+      val sat = base.firstOrNull { it.id == "satisfaction" }
+      if (sat != null) listOf(sat) + base.filter { it.id != "satisfaction" } else base
+    }
+  val selectedCriterion =
+    remember(selectableCriteria, selectedCriterionId) {
+      selectableCriteria.firstOrNull { it.id == selectedCriterionId }
+        ?: selectableCriteria.firstOrNull()
+    }
+  val personalQuintiles =
+    remember(selectedCriterion, uiState.entriesByDate) {
+      selectedCriterion?.let {
+        Sprint2RegularityLogic.computePersonalQuintiles(it, uiState.entriesByDate)
+      }
+    }
+  val selectedHabitSummary =
+    remember(selectedCriterion, uiState.entriesByDate) {
+      selectedCriterion?.let {
+        HabitEvolutionEngine.summarizeSingleCriterion(it, uiState.entriesByDate.values)
+      }
+    }
 
   val displayedMonth =
     remember(displayedMonthKey) {
@@ -165,6 +201,43 @@ fun HistoryScreen(
             }
           }
 
+          // Lot 2 #6: Compact single-line criterion selector above the calendar
+          if (selectableCriteria.size > 1) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              items(selectableCriteria, key = { it.id }) { crit ->
+                FilterChip(
+                  selected = crit.id == selectedCriterion?.id,
+                  onClick = { selectedCriterionId = crit.id },
+                  label = {
+                    Text(
+                      text = crit.label,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  },
+                )
+              }
+            }
+          }
+
+          if (selectedHabitSummary != null) {
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+              shape = RoundedCornerShape(8.dp),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text(
+                text =
+                  "30 derniers j : ${selectedHabitSummary.recent30dDisplay} (avant ${selectedHabitSummary.priorDisplay}) · ${selectedHabitSummary.regularityDisplay}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+              )
+            }
+          }
+
           when (viewMode) {
             CalendarViewMode.MONTH -> {
               MonthCalendarContent(
@@ -173,6 +246,8 @@ fun HistoryScreen(
                 entriesByDate = uiState.entriesByDate,
                 draftsByDate = uiState.draftsByDate,
                 jokerDates = uiState.streakSummary.jokerDatesInCurrentStreak,
+                selectedCriterion = selectedCriterion,
+                quintiles = personalQuintiles,
                 onPreviousMonth = {
                   displayedMonthKey = displayedMonth.minusMonths(1).toString()
                 },
@@ -193,6 +268,8 @@ fun HistoryScreen(
                 today = today,
                 entriesByDate = uiState.entriesByDate,
                 draftsByDate = uiState.draftsByDate,
+                selectedCriterion = selectedCriterion,
+                quintiles = personalQuintiles,
                 onPreviousYear = { displayedYear -= 1 },
                 onNextYear = {
                   if (displayedYear < today.year) displayedYear += 1
@@ -249,6 +326,8 @@ fun HistoryScreen(
       items(uiState.sortedEntriesDesc, key = { it.date }) { entry ->
         HistoryListEntryCard(
           entry = entry,
+          selectedCriterion = selectedCriterion,
+          milestone = uiState.milestonesByDate[entry.date],
           onClick = { onOpenDateInJournal(LocalDate.parse(entry.date)) },
         )
       }
@@ -340,6 +419,8 @@ private fun MonthCalendarContent(
   entriesByDate: Map<String, DailyEntry>,
   draftsByDate: Map<String, EntryDraft>,
   jokerDates: Set<LocalDate>,
+  selectedCriterion: Criterion?,
+  quintiles: PersonalQuintileScale?,
   onPreviousMonth: () -> Unit,
   onNextMonth: () -> Unit,
   onJumpToCurrentMonth: () -> Unit,
@@ -358,13 +439,16 @@ private fun MonthCalendarContent(
     }
 
   val cells =
-    remember(yearMonth, entriesByDate, draftsByDate, jokerDates, today) {
+    remember(yearMonth, entriesByDate, draftsByDate, jokerDates, today, selectedCriterion, quintiles) {
       Sprint2RegularityLogic.buildMonthCalendarCells(
         yearMonth = yearMonth,
         entriesByDate = entriesByDate,
         draftsByDate = draftsByDate,
         jokerDates = jokerDates,
         today = today,
+        outcomeCriterionId = selectedCriterion?.id ?: "satisfaction",
+        selectedCriterion = selectedCriterion,
+        quintiles = quintiles,
       )
     }
 
@@ -447,7 +531,7 @@ private fun MonthCalendarContent(
     }
 
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-    CalendarScoreLegend()
+    CalendarScoreLegend(selectedCriterion = selectedCriterion, quintiles = quintiles)
   }
 }
 
@@ -465,8 +549,10 @@ private fun CalendarDayCell(
 
   val bgColor: Color =
     when {
-      cell.hasEntry && cell.satisfactionScore != null -> scoreContainerColor(cell.satisfactionScore)
-      cell.hasEntry -> MaterialTheme.colorScheme.primaryContainer
+      cell.hasEntry && cell.booleanValue == true -> scoreContainerColor(5)
+      cell.hasEntry && cell.booleanValue == false -> MaterialTheme.colorScheme.surfaceVariant
+      cell.hasEntry && cell.displayColorLevel != null -> scoreContainerColor(cell.displayColorLevel)
+      cell.hasEntry -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
       cell.hasDraft -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
       else -> Color.Transparent
     }
@@ -474,8 +560,10 @@ private fun CalendarDayCell(
   val textColor: Color =
     when {
       cell.isFuture -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
-      cell.hasEntry && cell.satisfactionScore != null -> scoreOnContainerColor(cell.satisfactionScore)
-      cell.hasEntry -> MaterialTheme.colorScheme.onPrimaryContainer
+      cell.hasEntry && cell.booleanValue == true -> scoreOnContainerColor(5)
+      cell.hasEntry && cell.booleanValue == false -> MaterialTheme.colorScheme.onSurfaceVariant
+      cell.hasEntry && cell.displayColorLevel != null -> scoreOnContainerColor(cell.displayColorLevel)
+      cell.hasEntry -> MaterialTheme.colorScheme.onSurfaceVariant
       cell.hasDraft -> MaterialTheme.colorScheme.onTertiaryContainer
       else -> MaterialTheme.colorScheme.onSurface
     }
@@ -484,8 +572,8 @@ private fun CalendarDayCell(
     buildString {
       append("${cell.date}")
       when {
-        cell.hasEntry && cell.satisfactionScore != null ->
-          append(", satisfaction ${cell.satisfactionScore} sur 5")
+        cell.hasEntry && cell.formattedValue != null ->
+          append(", ${cell.formattedValue}")
         cell.hasEntry -> append(", journée remplie")
         cell.hasDraft -> append(", brouillon")
         cell.isMissingPast -> append(", journée manquante")
@@ -558,6 +646,8 @@ private fun YearInPixelsContent(
   today: LocalDate,
   entriesByDate: Map<String, DailyEntry>,
   draftsByDate: Map<String, EntryDraft>,
+  selectedCriterion: Criterion?,
+  quintiles: PersonalQuintileScale?,
   onPreviousYear: () -> Unit,
   onNextYear: () -> Unit,
   onSelectDate: (LocalDate) -> Unit,
@@ -638,11 +728,19 @@ private fun YearInPixelsContent(
             val isFuture = date.isAfter(today)
             val isMissingPast = date.isBefore(today) && entry == null
             val hasDraft = iso in draftsByDate
-            val score = entry?.values?.get("satisfaction")?.toIntOrNull()?.takeIf { it in 1..5 }
+            val (colorLevel, boolVal, _) =
+              Sprint2RegularityLogic.resolveCalendarCellVisual(
+                entry = entry,
+                outcomeCriterionId = selectedCriterion?.id ?: "satisfaction",
+                selectedCriterion = selectedCriterion,
+                quintiles = quintiles,
+              )
             val cellColor =
               when {
-                entry != null && score != null -> scoreContainerColor(score)
-                entry != null -> MaterialTheme.colorScheme.primaryContainer
+                entry != null && boolVal == true -> scoreContainerColor(5)
+                entry != null && boolVal == false -> MaterialTheme.colorScheme.surfaceVariant
+                entry != null && colorLevel != null -> scoreContainerColor(colorLevel)
+                entry != null -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
                 hasDraft -> MaterialTheme.colorScheme.tertiaryContainer
                 isFuture -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f)
                 else -> Color.Transparent
@@ -681,41 +779,115 @@ private fun YearInPixelsContent(
     }
 
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-    CalendarScoreLegend()
+    CalendarScoreLegend(selectedCriterion = selectedCriterion, quintiles = quintiles)
   }
 }
 
 @Composable
-private fun CalendarScoreLegend() {
+private fun CalendarScoreLegend(
+  selectedCriterion: Criterion? = null,
+  quintiles: PersonalQuintileScale? = null,
+) {
   val dashColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
+  val valueType = selectedCriterion?.valueType ?: CriterionValueType.SCALE_5
   Row(
     modifier = Modifier.fillMaxWidth(),
     horizontalArrangement = Arrangement.SpaceBetween,
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    Row(
-      horizontalArrangement = Arrangement.spacedBy(5.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Text(
-        text = "Satisfaction :",
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-      for (score in 1..5) {
-        Box(
-          modifier =
-            Modifier.size(16.dp)
-              .clip(CircleShape)
-              .background(scoreContainerColor(score)),
-          contentAlignment = Alignment.Center,
+    when (valueType) {
+      CriterionValueType.BOOLEAN -> {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Box(
+              modifier =
+                Modifier.size(14.dp)
+                  .clip(CircleShape)
+                  .background(scoreContainerColor(5))
+            )
+            Text(
+              text = "Oui",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Box(
+              modifier =
+                Modifier.size(14.dp)
+                  .clip(CircleShape)
+                  .background(MaterialTheme.colorScheme.surfaceVariant)
+            )
+            Text(
+              text = "Non",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+      CriterionValueType.DURATION,
+      CriterionValueType.NUMBER,
+      CriterionValueType.TIME_OF_DAY -> {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+          verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = score.toString(),
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            color = scoreOnContainerColor(score),
+            text = quintiles?.minDisplay ?: "Bas",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          for (lvl in 1..5) {
+            Box(
+              modifier =
+                Modifier.size(14.dp)
+                  .clip(CircleShape)
+                  .background(scoreContainerColor(lvl))
+            )
+          }
+          Text(
+            text = quintiles?.maxDisplay ?: "Haut",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+      else -> {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "Note :",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          for (score in 1..5) {
+            Box(
+              modifier =
+                Modifier.size(16.dp)
+                  .clip(CircleShape)
+                  .background(scoreContainerColor(score)),
+              contentAlignment = Alignment.Center,
+            ) {
+              Text(
+                text = score.toString(),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = scoreOnContainerColor(score),
+              )
+            }
+          }
         }
       }
     }
@@ -791,9 +963,12 @@ private fun DraftHistoryCard(
 @Composable
 private fun HistoryListEntryCard(
   entry: DailyEntry,
+  selectedCriterion: Criterion? = null,
+  milestone: LifeMilestone? = null,
   onClick: () -> Unit,
 ) {
   val date = LocalDate.parse(entry.date)
+  val rawSelected = selectedCriterion?.let { entry.values[it.id] }
   val satisfactionScore = entry.values["satisfaction"]?.toIntOrNull()?.takeIf { it in 1..5 }
   Card(
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -805,7 +980,22 @@ private fun HistoryListEntryCard(
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      if (satisfactionScore != null) {
+      if (selectedCriterion != null && selectedCriterion.id != "satisfaction" && !rawSelected.isNullOrBlank() && !ValueFormatters.isUnknownMarker(rawSelected)) {
+        val badgeText = ValueFormatters.formatForDisplay(selectedCriterion, rawSelected)
+        Surface(
+          color = MaterialTheme.colorScheme.secondaryContainer,
+          shape = RoundedCornerShape(10.dp),
+        ) {
+          Text(
+            text = badgeText,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+          )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+      } else if (satisfactionScore != null) {
         Surface(
           color = themedScoreSoftBackgroundColor(satisfactionScore),
           shape = RoundedCornerShape(10.dp),
@@ -830,8 +1020,21 @@ private fun HistoryListEntryCard(
           style = MaterialTheme.typography.titleSmall,
           fontWeight = FontWeight.Bold,
         )
+        if (milestone != null) {
+          Text(
+            text = "📍 ${milestone.title}",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.tertiary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        val filledCount =
+          entry.values.values.count { !ValueFormatters.isUnknownMarker(it) }
+        val atypicalSuffix = if (entry.metadata.isAtypical) " · Atypique" else ""
         Text(
-          text = "${entry.values.size} critère(s) renseigné(s)",
+          text = "$filledCount critère(s) renseigné(s)$atypicalSuffix",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.primary,
         )

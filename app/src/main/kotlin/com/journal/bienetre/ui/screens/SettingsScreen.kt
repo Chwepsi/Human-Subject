@@ -82,6 +82,9 @@ fun SettingsScreen(
   onSetReminderEnabled: (Boolean) -> Unit,
   onSetReminderManualTime: (Int?) -> Unit,
   onTriggerPreviewReminder: () -> Boolean,
+  onSetMorningSleepReminderEnabled: (Boolean) -> Unit = {},
+  onSetMorningSleepReminderMinutes: (Int) -> Unit = {},
+  onTriggerPreviewMorningSleepReminder: () -> Boolean = { false },
   onSetWeeklyDigestEnabled: (Boolean) -> Unit = {},
   onTriggerPreviewWeeklyDigest: () -> Boolean = { false },
   onSetAutoBackupEnabled: (Boolean) -> Unit = {},
@@ -105,6 +108,7 @@ fun SettingsScreen(
   var showDemoConfirm by remember { mutableStateOf(false) }
   var showClearConfirm by remember { mutableStateOf(false) }
   var showReminderTimePicker by remember { mutableStateOf(false) }
+  var showMorningTimePicker by remember { mutableStateOf(false) }
   var pendingPermissionPurpose by remember { mutableStateOf<String?>(null) }
 
   val notifPermissionLauncher =
@@ -113,6 +117,15 @@ fun SettingsScreen(
     ) { granted ->
       onRefreshReminderCapabilities()
       when (pendingPermissionPurpose) {
+        "morning" -> {
+          if (granted) {
+            onSetMorningSleepReminderEnabled(true)
+            onShowMessage("Micro-rappel matinal (sommeil) activé")
+          } else {
+            onSetMorningSleepReminderEnabled(false)
+            onShowMessage("Autorisez les notifications pour recevoir le micro-rappel matinal")
+          }
+        }
         "weekly" -> {
           if (granted) {
             onSetWeeklyDigestEnabled(true)
@@ -347,7 +360,7 @@ fun SettingsScreen(
         ) {
           Column(modifier = Modifier.weight(1f)) {
             Text(
-              text = "Health Connect (Sommeil, Pas, Sport, FC)",
+              text = "Health Connect (Sommeil, Pas, Sport, FC, VFC)",
               style = MaterialTheme.typography.bodyMedium,
               fontWeight = FontWeight.Medium,
             )
@@ -523,6 +536,101 @@ fun SettingsScreen(
             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
           ) {
             Text("Revenir à l'heure habituelle ($smartClock)")
+          }
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        // Lot 3 #10: Micro-rappel matinal (qualité du sommeil au réveil, 1 à 5 inline dans le brouillon)
+        val morningMins = uiState.morningSleepReminderMinutes
+        val morningClock = DailyReminderManager.formatMinutesClock(morningMins)
+        if (showMorningTimePicker) {
+          JournalTimePickerDialog(
+            title = "Heure du micro-rappel matinal",
+            initialHour = (morningMins / 60) % 24,
+            initialMinute = morningMins % 60,
+            onConfirm = { hourOfDay, minute ->
+              val nextMins = hourOfDay * 60 + minute
+              onSetMorningSleepReminderMinutes(nextMins)
+              onShowMessage(
+                "Micro-rappel matinal réglé à ${DailyReminderManager.formatMinutesClock(nextMins)}"
+              )
+            },
+            onDismiss = { showMorningTimePicker = false },
+          )
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+              text = "Micro-rappel matinal (sommeil)",
+              style = MaterialTheme.typography.bodyMedium,
+              fontWeight = FontWeight.Medium,
+            )
+            Text(
+              text = "Notez la qualité du sommeil (1 à 5) au réveil directement depuis la notification, dans le brouillon du jour.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Spacer(modifier = Modifier.width(8.dp))
+          Switch(
+            checked = uiState.morningSleepReminderEnabled && uiState.notificationPermissionGranted,
+            onCheckedChange = { wantEnable ->
+              if (wantEnable) {
+                if (
+                  Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !DailyReminderManager.hasNotificationPermission(context)
+                ) {
+                  pendingPermissionPurpose = "morning"
+                  notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                  onSetMorningSleepReminderEnabled(true)
+                  onShowMessage("Micro-rappel matinal activé à $morningClock")
+                }
+              } else {
+                onSetMorningSleepReminderEnabled(false)
+                onShowMessage("Micro-rappel matinal désactivé")
+              }
+            },
+          )
+        }
+        Text(
+          text = "Heure matinale : $morningClock (widget adaptatif actif avant 11h)",
+          style = MaterialTheme.typography.bodySmall,
+          fontWeight = FontWeight.Medium,
+          color = MaterialTheme.colorScheme.primary,
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedButton(
+            onClick = { showMorningTimePicker = true },
+            modifier = Modifier.weight(1f),
+          ) {
+            Text("Modifier l'heure", maxLines = 1, overflow = TextOverflow.Ellipsis)
+          }
+          OutlinedButton(
+            onClick = {
+              if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                  !DailyReminderManager.hasNotificationPermission(context)
+              ) {
+                pendingPermissionPurpose = "morning"
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+              } else if (onTriggerPreviewMorningSleepReminder()) {
+                onShowMessage("Notification matinale de test envoyée")
+              } else {
+                onShowMessage("Impossible d'afficher la notification")
+              }
+            },
+            modifier = Modifier.weight(1f),
+          ) {
+            Text("Tester", maxLines = 1)
           }
         }
 
@@ -787,9 +895,9 @@ fun SettingsScreen(
     item {
       SettingsSectionCard(title = "5. Rigueur scientifique") {
         SettingsSwitchRow(
-          title = "Protocole anti-biais (ordre aléatoire)",
+          title = "Protocole anti-biais (alternance par bloc)",
           subtitle =
-            "Mélange les questions subjectives chaque jour — plus rigoureux, un peu plus lent. L'ordre reste figé dès que la saisie du jour a commencé.",
+            "En mode Liste, alterne Cible ↔ Médiateurs un jour sur deux après les faits objectifs (sans casser vos repères). En mode Express, la rotation complète reste active par défaut.",
           checked = uiState.antiBiasOrderEnabled,
           onToggle = onToggleAntiBiasOrder,
         )

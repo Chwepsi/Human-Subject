@@ -356,8 +356,12 @@ object NaturalLanguageInsightEngine {
       criteria.firstOrNull { it.id == targetCriterionId }
         ?: criteria.firstOrNull { it.valueType.isQuantitative }
     val countForTarget =
-      if (targetCrit != null) entries.count { !it.values[targetCrit.id].isNullOrBlank() }
-      else entries.size
+      if (targetCrit != null) {
+        entries.count {
+          val raw = it.values[targetCrit.id]
+          !raw.isNullOrBlank() && !ValueFormatters.isUnknownMarker(raw)
+        }
+      } else entries.size
     val milestone = Sprint2RegularityLogic.computeAnalysisMilestone(countForTarget)
     return "${milestone.headlineFr}."
   }

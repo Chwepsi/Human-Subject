@@ -380,5 +380,15 @@ class SurveyScienceCatalogTest {
       )
     assertEquals("07:30", merge.autoFilledValues["duree_sommeil"])
     assertTrue(merge.conflicts.isEmpty())
+
+    // Lot 1 #3: Contextual SCALE_5 criteria allow explicit N/A skip, displayed as "N/A"
+    for (ctxId in listOf("satisfaction_travail", "famille", "amities", "relations")) {
+      val crit = DefaultCriteriaCatalog.all.first { it.id == ctxId }
+      assertTrue(
+        "Contextual scale $ctxId must have allowUnknownSkip = true",
+        SurveyScienceCatalog.specFor(crit).allowUnknownSkip,
+      )
+      assertEquals("N/A", ValueFormatters.formatForDisplay(crit, marker))
+    }
   }
 }

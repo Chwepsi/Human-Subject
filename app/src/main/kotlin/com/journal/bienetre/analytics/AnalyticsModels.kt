@@ -2,6 +2,7 @@ package com.journal.bienetre.analytics
 
 import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
+import com.journal.bienetre.model.LifeMilestone
 import com.journal.bienetre.model.NOf1Experiment
 
 enum class ReliabilityTier(val labelFr: String) {
@@ -309,6 +310,9 @@ data class NOf1EvaluationResult(
   val causalConfidencePercent: Int,
   val isStatisticallyMeaningful: Boolean,
   val verdictFr: String,
+  val verifiedAdherenceDays: Int = 0,
+  val washoutExcludedDays: Int = 0,
+  val completeBlocksCount: Int = 0,
 )
 
 data class ArchetypeTargetItem(
@@ -331,6 +335,56 @@ data class DayArchetype(
 data class NaturalLanguageSection(
   val title: String,
   val body: String,
+)
+
+data class HabitEvolutionSummary(
+  val criterion: Criterion,
+  val observedDays: Int,
+  val recent30dMean: Double,
+  val priorMean: Double,
+  val recent30dDisplay: String,
+  val priorDisplay: String,
+  val deltaText: String,
+  val regularityDisplay: String,
+)
+
+data class HabitChangePoint(
+  val criterion: Criterion,
+  val changeDate: String,
+  val beforeDays: Int,
+  val afterDays: Int,
+  val beforeMean: Double,
+  val afterMean: Double,
+  val beforeDisplay: String,
+  val afterDisplay: String,
+  val effectSizeD: Double,
+  val tStatistic: Double,
+  val targetCriterion: Criterion?,
+  val associatedTargetDelta: Double?,
+  val associatedTargetDeltaDisplay: String?,
+  val isRecent: Boolean,
+  val summaryFr: String,
+)
+
+data class MilestoneImpactSummary(
+  val milestone: LifeMilestone,
+  val targetCriterion: Criterion,
+  val beforeDays: Int,
+  val afterDays: Int,
+  val beforeMean: Double?,
+  val afterMean: Double?,
+  val beforeDisplay: String?,
+  val afterDisplay: String?,
+  val deltaValue: Double?,
+  val deltaDisplay: String?,
+  val levelShiftIts: Double?,
+  val summaryFr: String,
+)
+
+data class HabitEvolutionReport(
+  val habitSummaries: List<HabitEvolutionSummary> = emptyList(),
+  val changePoints: List<HabitChangePoint> = emptyList(),
+  val milestoneImpacts: List<MilestoneImpactSummary> = emptyList(),
 )
 
 data class TabularRegressionReport(
@@ -360,4 +414,5 @@ data class TabularRegressionReport(
   val dayRescueSimulation: DayRescueSimulation? = null,
   val experimentSuggestions: List<ExperimentCandidateSuggestion> = emptyList(),
   val experimentEvaluations: List<NOf1EvaluationResult> = emptyList(),
+  val habitEvolutionReport: HabitEvolutionReport? = null,
 )

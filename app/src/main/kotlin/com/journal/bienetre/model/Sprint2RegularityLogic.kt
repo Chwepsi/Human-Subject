@@ -51,7 +51,29 @@ data class CalendarDayCellState(
   val isJokerBridged: Boolean,
   val isToday: Boolean,
   val isFuture: Boolean,
+  val displayColorLevel: Int? = satisfactionScore,
+  val booleanValue: Boolean? = null,
+  val formattedValue: String? = null,
 )
+
+data class PersonalQuintileScale(
+  val criterionId: String,
+  val valueType: CriterionValueType,
+  val cutoffs: List<Double>, // 4 ascending cutoffs partitioning into 5 quintiles (1..5)
+  val minDisplay: String,
+  val maxDisplay: String,
+  val circularMapper: ((Double) -> Double)? = null,
+) {
+  fun levelForRawValue(raw: String): Int? {
+    val scalar = ValueFormatters.toScalarOrMinutes(valueType, raw) ?: return null
+    val v = circularMapper?.invoke(scalar) ?: scalar
+    var bucket = 1
+    for (c in cutoffs) {
+      if (v > c) bucket++
+    }
+    return bucket.coerceIn(1, 5)
+  }
+}
 
 data class SaveClosureSnapshot(
   val dateIso: String,
@@ -61,6 +83,7 @@ data class SaveClosureSnapshot(
   val todayScoreDisplay: String?,
   val historicalMeanDisplay: String?,
   val insightText: String,
+  val isSoberMode: Boolean = false,
 )
 
 /**
@@ -344,7 +367,119 @@ object Sprint2RegularityLogic {
   }
 
   /**
-   * D2 & M4: Builds Monday-aligned calendar cells for [yearMonth], padding leading slots with null.
+   * Lot 2 #9: Returns true when closure feedback must remain sober and neutral
+   * (low score <= 2/5 on a subjective scale, or active N-of-1 experiment to prevent Hawthorne bias).
+   */
+  fun shouldUseSoberClosure(
+    outcomeCriterion: Criterion?,
+    rawOutcomeValue: String?,
+    hasActiveExperiment: Boolean,
+  ): Boolean {
+    if (hasActiveExperiment) return true
+    if (outcomeCriterion?.valueType == CriterionValueType.SCALE_5) {
+      val score = rawOutcomeValue?.toIntOrNull()
+      if (score != null && score <= 2) return true
+    }
+    return false
+  }
+
+  /**
+   * Lot 2 #6: Computes personal quintile thresholds (5 levels) for continuous criteria
+   * (DURATION, NUMBER, TIME_OF_DAY) so calendar cells reflect the user's own distribution.
+   */
+  fun computePersonalQuintiles(
+    criterion: Criterion,
+    entriesByDate: Map<String, DailyEntry>,
+  ): PersonalQuintileScale? {
+    if (
+      criterion.valueType != CriterionValueType.DURATION &&
+        criterion.valueType != CriterionValueType.NUMBER &&
+        criterion.valueType != CriterionValueType.TIME_OF_DAY
+    ) {
+      return null
+    }
+    val rawScalars =
+      entriesByDate.values.mapNotNull { entry ->
+        val raw = entry.values[criterion.id] ?: return@mapNotNull null
+        ValueFormatters.toScalarOrMinutes(criterion.valueType, raw)
+      }
+    if (rawScalars.isEmpty()) return null
+
+    val circularMapper: ((Double) -> Double)? =
+      if (criterion.valueType == CriterionValueType.TIME_OF_DAY) {
+        ValueFormatters.unwrapCircularTimeHours(rawScalars).second
+      } else {
+        null
+      }
+    val sorted = rawScalars.map { circularMapper?.invoke(it) ?: it }.sorted()
+    val minVal = sorted.first()
+    val maxVal = sorted.last()
+
+    fun quantile(q: Double): Double {
+      if (sorted.size == 1) return sorted[0]
+      val pos = q * (sorted.size - 1)
+      val lo = pos.toInt().coerceIn(0, sorted.lastIndex)
+      val hi = (lo + 1).coerceIn(0, sorted.lastIndex)
+      val frac = pos - lo
+      return sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
+
+    val cutoffs = listOf(quantile(0.20), quantile(0.40), quantile(0.60), quantile(0.80))
+    return PersonalQuintileScale(
+      criterionId = criterion.id,
+      valueType = criterion.valueType,
+      cutoffs = cutoffs,
+      minDisplay = ValueFormatters.formatNumericPrediction(criterion, minVal),
+      maxDisplay = ValueFormatters.formatNumericPrediction(criterion, maxVal),
+      circularMapper = circularMapper,
+    )
+  }
+
+  /**
+   * Resolves (colorLevel 1..5, booleanValue, formattedValue) for any entry and selected criterion.
+   */
+  fun resolveCalendarCellVisual(
+    entry: DailyEntry?,
+    outcomeCriterionId: String,
+    selectedCriterion: Criterion?,
+    quintiles: PersonalQuintileScale?,
+  ): Triple<Int?, Boolean?, String?> {
+    if (entry == null) return Triple(null, null, null)
+    val critId = selectedCriterion?.id ?: outcomeCriterionId
+    val raw = entry.values[critId] ?: return Triple(null, null, null)
+    if (ValueFormatters.isUnknownMarker(raw)) return Triple(null, null, "N/A")
+
+    val valueType = selectedCriterion?.valueType ?: CriterionValueType.SCALE_5
+    val formatted =
+      if (selectedCriterion != null) ValueFormatters.formatForDisplay(selectedCriterion, raw)
+      else raw
+
+    return when (valueType) {
+      CriterionValueType.SCALE_5 -> {
+        val score = raw.toIntOrNull()?.takeIf { it in 1..5 }
+        Triple(score, null, formatted)
+      }
+      CriterionValueType.BOOLEAN -> {
+        val b =
+          when (raw.trim()) {
+            "1" -> true
+            "0" -> false
+            else -> null
+          }
+        Triple(null, b, formatted)
+      }
+      CriterionValueType.DURATION,
+      CriterionValueType.NUMBER,
+      CriterionValueType.TIME_OF_DAY -> {
+        val lvl = quintiles?.levelForRawValue(raw)
+        Triple(lvl, null, formatted)
+      }
+      CriterionValueType.TEXT -> Triple(null, null, formatted)
+    }
+  }
+
+  /**
+   * D2 & M4 & Lot 2 #6: Builds Monday-aligned calendar cells for [yearMonth], padding leading slots with null.
    */
   fun buildMonthCalendarCells(
     yearMonth: YearMonth,
@@ -353,11 +488,17 @@ object Sprint2RegularityLogic {
     jokerDates: Set<LocalDate> = emptySet(),
     today: LocalDate = LocalDate.now(),
     outcomeCriterionId: String = "satisfaction",
+    selectedCriterion: Criterion? = null,
+    quintiles: PersonalQuintileScale? = null,
   ): List<CalendarDayCellState?> {
     val firstDay = yearMonth.atDay(1)
     val leadingEmptyCount = (firstDay.dayOfWeek.value - DayOfWeek.MONDAY.value).coerceIn(0, 6)
     val cells = ArrayList<CalendarDayCellState?>(leadingEmptyCount + yearMonth.lengthOfMonth())
     repeat(leadingEmptyCount) { cells.add(null) }
+
+    val effectiveQuintiles =
+      quintiles
+        ?: selectedCriterion?.let { computePersonalQuintiles(it, entriesByDate) }
 
     for (day in 1..yearMonth.lengthOfMonth()) {
       val date = yearMonth.atDay(day)
@@ -365,18 +506,32 @@ object Sprint2RegularityLogic {
       val entry = entriesByDate[iso]
       val hasEntry = entry != null
       val hasDraft = iso in draftsByDate
-      val score = entry?.values?.get(outcomeCriterionId)?.toIntOrNull()?.takeIf { it in 1..5 }
+      val (colorLevel, boolVal, formatted) =
+        resolveCalendarCellVisual(
+          entry = entry,
+          outcomeCriterionId = outcomeCriterionId,
+          selectedCriterion = selectedCriterion,
+          quintiles = effectiveQuintiles,
+        )
       val isFuture = date.isAfter(today)
       cells.add(
         CalendarDayCellState(
           date = date,
-          satisfactionScore = score,
+          satisfactionScore =
+            if (selectedCriterion == null || selectedCriterion.valueType == CriterionValueType.SCALE_5) {
+              colorLevel
+            } else {
+              null
+            },
           hasEntry = hasEntry,
           hasDraft = hasDraft,
           isMissingPast = date.isBefore(today) && !hasEntry,
           isJokerBridged = date in jokerDates,
           isToday = date == today,
           isFuture = isFuture,
+          displayColorLevel = colorLevel,
+          booleanValue = boolVal,
+          formattedValue = formatted,
         )
       )
     }

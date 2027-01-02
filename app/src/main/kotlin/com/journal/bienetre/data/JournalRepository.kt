@@ -7,6 +7,7 @@ import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.CsvDelimiter
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.EntryDraft
+import com.journal.bienetre.model.LifeMilestone
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.TrackingMode
 import java.io.File
@@ -174,13 +175,14 @@ class JournalRepository(context: Context) {
     entries: List<DailyEntry>,
     trackingModesToUpdate: Map<String, TrackingMode>,
     demoExperiments: List<NOf1Experiment> = emptyList(),
+    demoMilestones: List<LifeMilestone> = emptyList(),
     delimiter: CsvDelimiter = CsvDelimiter.COMMA,
     includeMetadata: Boolean = false,
     syncCsvNow: Boolean = false,
   ) {
     isDemoMode = true
     prefs.edit().putBoolean(KEY_DEMO_MODE, true).apply()
-    demoDbHelper.resetAndLoadDemoDataset(entries, trackingModesToUpdate, demoExperiments)
+    demoDbHelper.resetAndLoadDemoDataset(entries, trackingModesToUpdate, demoExperiments, demoMilestones)
     if (syncCsvNow) syncInternalCsv(delimiter, includeMetadata)
   }
 
@@ -204,6 +206,16 @@ class JournalRepository(context: Context) {
 
   fun deleteExperiment(id: String) {
     activeDb.deleteExperiment(id)
+  }
+
+  fun getAllMilestones(): List<LifeMilestone> = activeDb.getAllMilestones()
+
+  fun saveMilestone(milestone: LifeMilestone) {
+    activeDb.saveMilestone(milestone)
+  }
+
+  fun deleteMilestone(date: String) {
+    activeDb.deleteMilestone(date)
   }
 
   fun clearAllEntries(

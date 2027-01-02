@@ -11,7 +11,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 object ValueFormatters {
-  /** Draft-only sentinel meaning "user doesn't know today" (stripped on save, never stored as a fake value). */
+  /** Explicit N/A ("Je ne sais pas / Non applicable") sentinel persisted in daily_values to distinguish MCAR skips from MNAR omissions. */
   const val UNKNOWN_VALUE_MARKER = "?"
 
   private val hhMmRegex = Regex("^(\\d{1,2}):(\\d{2})$")
@@ -123,6 +123,7 @@ object ValueFormatters {
   fun formatForDisplay(criterion: Criterion, raw: String): String {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return "—"
+    if (isUnknownMarker(trimmed)) return "N/A"
     return when (criterion.valueType) {
       CriterionValueType.SCALE_5 -> "$trimmed / 5"
       CriterionValueType.BOOLEAN -> if (trimmed == "1") "Oui" else "Non"

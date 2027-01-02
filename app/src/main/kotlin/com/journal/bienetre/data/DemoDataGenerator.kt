@@ -3,6 +3,7 @@ package com.journal.bienetre.data
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.EntryMetadata
 import com.journal.bienetre.model.ExperimentStatus
+import com.journal.bienetre.model.LifeMilestone
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.model.ValueFormatters
@@ -64,6 +65,14 @@ object DemoDataGenerator {
       )
     )
   }
+
+  fun generateDemoMilestones(endDate: LocalDate = LocalDate.now()): List<LifeMilestone> =
+    listOf(
+      LifeMilestone(
+        date = endDate.minusDays(42).toString(),
+        title = "Nouveau rythme sommeil & sport",
+      )
+    )
 
   fun generate90Days(endDate: LocalDate = LocalDate.now()): List<DailyEntry> {
     val rng = Random(42)

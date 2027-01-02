@@ -19,17 +19,56 @@ data class DatasetDerivedState(
   val textSuggestionsByCriterion: Map<String, List<String>> = emptyMap(),
 )
 
+data class OrderedCriteriaLists(
+  val required: List<Criterion> = emptyList(),
+  val optionalVisible: List<Criterion> = emptyList(),
+  val optionalHidden: List<Criterion> = emptyList(),
+  val allOptional: List<Criterion> = emptyList(),
+)
+
 /**
  * G3: Pure calculators for derived UI state fields so Compose recomposition and keystrokes
  * never re-scan the whole history or re-compute correlations.
  */
 object DerivedUiStateCalculator {
+  const val PLANNED_MISSINGNESS_MIN_OPTIONAL = 4
+  const val PLANNED_MISSINGNESS_DAILY_COUNT = 2
+
   fun computeOrderedLists(
     criteria: List<Criterion>,
     selectedDate: LocalDate,
     antiBiasEnabled: Boolean,
     frozenOrderIds: List<String>,
+    plannedMissingnessEnabled: Boolean = false,
+    passiveOrFilledOptionalIds: Set<String> = emptySet(),
   ): Pair<List<Criterion>, List<Criterion>> {
+    val bundle =
+      computeOrderedListsWithRotation(
+        criteria = criteria,
+        selectedDate = selectedDate,
+        antiBiasEnabled = antiBiasEnabled,
+        frozenOrderIds = frozenOrderIds,
+        plannedMissingnessEnabled = plannedMissingnessEnabled,
+        passiveOrFilledOptionalIds = passiveOrFilledOptionalIds,
+      )
+    return bundle.required to bundle.optionalVisible
+  }
+
+  /**
+   * Lot 2 #5: Planned Missingness Design (MCAR by construction).
+   * When enabled and at least 4 optional criteria are tracked, selects 2 optional criteria per day
+   * deterministically via a shuffled cyclic traversal so every optional criterion gets balanced
+   * coverage over 14 days, while always keeping optional criteria already filled by passive
+   * sensors or user input visible.
+   */
+  fun computeOrderedListsWithRotation(
+    criteria: List<Criterion>,
+    selectedDate: LocalDate,
+    antiBiasEnabled: Boolean,
+    frozenOrderIds: List<String>,
+    plannedMissingnessEnabled: Boolean = false,
+    passiveOrFilledOptionalIds: Set<String> = emptySet(),
+  ): OrderedCriteriaLists {
     val req =
       DailyFormFlowLogic.computeOrderedCriteria(
         list = criteria.filter { it.trackingMode == TrackingMode.REQUIRED },
@@ -37,14 +76,76 @@ object DerivedUiStateCalculator {
         antiBiasEnabled = antiBiasEnabled,
         frozenOrderIds = frozenOrderIds,
       )
-    val opt =
+    val allOpt =
       DailyFormFlowLogic.computeOrderedCriteria(
         list = criteria.filter { it.trackingMode == TrackingMode.OPTIONAL },
         date = selectedDate,
         antiBiasEnabled = antiBiasEnabled,
         frozenOrderIds = frozenOrderIds,
       )
-    return req to opt
+
+    if (!plannedMissingnessEnabled || allOpt.size < PLANNED_MISSINGNESS_MIN_OPTIONAL) {
+      return OrderedCriteriaLists(
+        required = req,
+        optionalVisible = allOpt,
+        optionalHidden = emptyList(),
+        allOptional = allOpt,
+      )
+    }
+
+    val canonicalOptIds =
+      criteria
+        .filter { it.trackingMode == TrackingMode.OPTIONAL }
+        .sortedWith(compareBy<Criterion>({ it.sortOrder }, { it.id }))
+        .map { it.id }
+
+    val pickedIds =
+      selectPlannedMissingnessIdsForDate(
+        canonicalOptionalIds = canonicalOptIds,
+        date = selectedDate,
+        dailyCount = PLANNED_MISSINGNESS_DAILY_COUNT,
+      )
+    val visibleSet = pickedIds + passiveOrFilledOptionalIds
+    val (visibleOpt, hiddenOpt) = allOpt.partition { it.id in visibleSet }
+    return OrderedCriteriaLists(
+      required = req,
+      optionalVisible = visibleOpt,
+      optionalHidden = hiddenOpt,
+      allOptional = allOpt,
+    )
+  }
+
+  /**
+   * Deterministic shuffled cyclic traversal over [canonicalOptionalIds] indexed by
+   * [date.toEpochDay]. Because a single deterministic shuffled order is traversed cyclically,
+   * ANY contiguous window of M picks visits each criterion once, guaranteeing balanced MCAR
+   * coverage over any 14-day window (exact equality whenever 28 is divisible by M, and max
+   * difference <= 1 for any M >= 4) with 2 strictly distinct picks each day.
+   */
+  fun selectPlannedMissingnessIdsForDate(
+    canonicalOptionalIds: List<String>,
+    date: LocalDate,
+    dailyCount: Int = PLANNED_MISSINGNESS_DAILY_COUNT,
+  ): Set<String> {
+    val m = canonicalOptionalIds.size
+    if (m <= dailyCount) return canonicalOptionalIds.toSet()
+
+    var stableSeed = 1469598103934665603L
+    for (id in canonicalOptionalIds) {
+      for (ch in id) {
+        stableSeed = (stableSeed xor ch.code.toLong()) * 1099511628211L
+      }
+      stableSeed = (stableSeed xor 0xFFL) * 1099511628211L
+    }
+    val shuffledOrder = canonicalOptionalIds.shuffled(kotlin.random.Random(stableSeed))
+
+    val dayIndex = Math.floorMod(date.toEpochDay(), m.toLong())
+    val daySlotBase = Math.floorMod(dayIndex * dailyCount.toLong(), m.toLong()).toInt()
+    val selected = LinkedHashSet<String>(dailyCount)
+    for (offset in 0 until dailyCount) {
+      selected.add(shuffledOrder[(daySlotBase + offset) % m])
+    }
+    return selected
   }
 
   fun computeDatasetDerived(
@@ -55,12 +156,15 @@ object DerivedUiStateCalculator {
     val sortedDesc = entriesList.sortedByDescending { it.date }
     val activeCols = CsvExporter.activeCsvColumns(criteria, entriesList)
     val correlations =
-      CsvExporter.computeCorrelations(criteria, entriesList, minSharedDays = 3)
+      CsvExporter.computeCorrelations(criteria, entriesList)
     val analyzableTargets =
       criteria.filter { crit ->
         crit.valueType.isQuantitative &&
           (crit.trackingMode != TrackingMode.NONE ||
-            entriesList.any { !it.values[crit.id].isNullOrBlank() })
+            entriesList.any {
+              val raw = it.values[crit.id]
+              !raw.isNullOrBlank() && !ValueFormatters.isUnknownMarker(raw)
+            })
       }
     val textCriteria = criteria.filter { it.valueType == CriterionValueType.TEXT }
     val textSuggestions =
@@ -70,7 +174,11 @@ object DerivedUiStateCalculator {
         textCriteria.associate { crit ->
           val topValues =
             entriesList
-              .mapNotNull { it.values[crit.id]?.trim()?.takeIf { s -> s.isNotEmpty() } }
+              .mapNotNull {
+                it.values[crit.id]?.trim()?.takeIf { s ->
+                  s.isNotEmpty() && !ValueFormatters.isUnknownMarker(s)
+                }
+              }
               .groupingBy { it }
               .eachCount()
               .entries
@@ -348,7 +456,7 @@ object WeeklyDigestLogic {
     val targetId = outcomeCrit?.id ?: "satisfaction"
     val criteriaById = criteria.associateBy { it.id }
     val correlations =
-      CsvExporter.computeCorrelations(criteria, entries.toList(), minSharedDays = 3)
+      CsvExporter.computeCorrelations(criteria, entries.toList())
     val topLeverFromCorr =
       correlations
         .asSequence()
@@ -360,7 +468,10 @@ object WeeklyDigestLogic {
         }
         .filter { (other, _) ->
           other.causalRole == CausalRole.LEVER &&
-            weekEntries.any { !it.values[other.id].isNullOrBlank() }
+            weekEntries.any {
+              val raw = it.values[other.id]
+              !raw.isNullOrBlank() && !ValueFormatters.isUnknownMarker(raw)
+            }
         }
         .maxByOrNull { it.second }
         ?.first

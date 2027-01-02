@@ -83,6 +83,7 @@ import androidx.compose.ui.unit.sp
 import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionSmartDefaults
 import com.journal.bienetre.model.CriterionValueType
+import com.journal.bienetre.model.DailyFormFlowLogic
 import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.ObjectiveQuickFillHints
 import com.journal.bienetre.model.QuickValuePreset
@@ -151,7 +152,14 @@ fun ExpressEntryScreen(
   onShowMessage: (String) -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val required = uiState.requiredCriteria
+  val required =
+    remember(uiState.requiredCriteria, uiState.selectedDate, uiState.currentFrozenOrderIds) {
+      DailyFormFlowLogic.computeExpressOrderedCriteria(
+        list = uiState.requiredCriteria,
+        date = uiState.selectedDate,
+        frozenOrderIds = uiState.currentFrozenOrderIds,
+      )
+    }
   val view = LocalView.current
   val scope = rememberCoroutineScope()
 
@@ -201,9 +209,11 @@ fun ExpressEntryScreen(
     modifier = modifier.fillMaxSize().imePadding(),
   ) {
     if (isSaved) {
+      val totalOptionalCount =
+        uiState.allOptionalCriteria.size.takeIf { it > 0 } ?: uiState.optionalCriteria.size
       ExpressPostSaveScreen(
         closure = uiState.lastSaveClosure,
-        optionalCount = uiState.optionalCriteria.size,
+        optionalCount = totalOptionalCount,
         currentComment = uiState.existingEntry?.comment.orEmpty(),
         quickNoteTags = uiState.quickNoteTags.take(6),
         onOpenOptional = onOpenOptionalCriteria,
@@ -357,7 +367,7 @@ fun ExpressEntryScreen(
               shape = RoundedCornerShape(999.dp),
             ) {
               Text(
-                text = activeCrit.category,
+                text = "${activeCrit.category} · ${activeCrit.label}",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                 maxLines = 1,
@@ -368,8 +378,9 @@ fun ExpressEntryScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
+            // Lot 2 #9: Display natural questionPrompt as main heading in Express Mode
             Text(
-              text = activeCrit.label,
+              text = spec.questionPrompt.ifBlank { activeCrit.label },
               style = MaterialTheme.typography.headlineSmall,
               fontWeight = FontWeight.Bold,
               textAlign = TextAlign.Center,
@@ -393,11 +404,12 @@ fun ExpressEntryScreen(
                 val useEmojis = spec.useAffectiveEmojis
                 Row(
                   modifier = Modifier.fillMaxWidth().selectableGroup(),
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                   for (score in 1..5) {
                     val isSelected = selectedScore == score
                     val anchorText = SurveyScienceCatalog.scaleAnchorFor(activeCrit, score)
+                    val shortAnchor = SurveyScienceCatalog.shortScaleAnchorFor(activeCrit, score)
                     val bgColor =
                       when {
                         useEmojis && isSelected -> scoreContainerColor(score)
@@ -417,59 +429,77 @@ fun ExpressEntryScreen(
                         isSelected -> MaterialTheme.colorScheme.primary
                         else -> MaterialTheme.colorScheme.outlineVariant
                       }
-                    Surface(
-                      color = bgColor,
-                      shape = RoundedCornerShape(14.dp),
-                      border =
-                        BorderStroke(
-                          width = if (isSelected) 2.dp else 1.dp,
-                          color = borderColor,
-                        ),
-                      modifier =
-                        Modifier.weight(1f)
-                          .height(if (useEmojis) 64.dp else 56.dp)
-                          .semantics {
-                            contentDescription = "${activeCrit.label} note $score sur 5 : $anchorText"
-                          }
-                          .clip(RoundedCornerShape(14.dp))
-                          .selectable(
-                            selected = isSelected,
-                            role = Role.RadioButton,
-                            onClick = {
-                              performSelectionHaptic(view)
-                              val rawStr = score.toString()
-                              onSelectDiscreteValue(activeCrit.id, rawStr)
-                              advanceAfterSelection(uiState.draftValues + (activeCrit.id to rawStr))
-                            },
-                          ),
+                    Column(
+                      modifier = Modifier.weight(1f),
+                      horizontalAlignment = Alignment.CenterHorizontally,
+                      verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                      Column(
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
+                      Surface(
+                        color = bgColor,
+                        shape = RoundedCornerShape(14.dp),
+                        border =
+                          BorderStroke(
+                            width = if (isSelected) 2.dp else 1.dp,
+                            color = borderColor,
+                          ),
+                        modifier =
+                          Modifier.fillMaxWidth()
+                            .height(if (useEmojis) 64.dp else 56.dp)
+                            .semantics {
+                              contentDescription = "${activeCrit.label} note $score sur 5 : $anchorText"
+                            }
+                            .clip(RoundedCornerShape(14.dp))
+                            .selectable(
+                              selected = isSelected,
+                              role = Role.RadioButton,
+                              onClick = {
+                                performSelectionHaptic(view)
+                                val rawStr = score.toString()
+                                onSelectDiscreteValue(activeCrit.id, rawStr)
+                                advanceAfterSelection(uiState.draftValues + (activeCrit.id to rawStr))
+                              },
+                            ),
                       ) {
-                        if (useEmojis) {
+                        Column(
+                          modifier = Modifier.fillMaxSize(),
+                          horizontalAlignment = Alignment.CenterHorizontally,
+                          verticalArrangement = Arrangement.Center,
+                        ) {
+                          if (useEmojis) {
+                            Text(
+                              text = Sprint3ZeroFrictionLogic.scaleEmoji(score),
+                              fontSize = 22.sp,
+                            )
+                          }
                           Text(
-                            text = Sprint3ZeroFrictionLogic.scaleEmoji(score),
-                            fontSize = 22.sp,
+                            text = score.toString(),
+                            style =
+                              if (useEmojis) MaterialTheme.typography.labelLarge
+                              else MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = fgColor,
                           )
                         }
-                        Text(
-                          text = score.toString(),
-                          style =
-                            if (useEmojis) MaterialTheme.typography.labelLarge
-                            else MaterialTheme.typography.titleMedium,
-                          fontWeight = FontWeight.Bold,
-                          color = fgColor,
-                        )
                       }
+                      // Lot 2 #9: Visible micro-label under every score 1..5 before tapping
+                      Text(
+                        text = shortAnchor,
+                        fontSize = 10.sp,
+                        lineHeight = 12.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        color =
+                          if (isSelected) MaterialTheme.colorScheme.primary
+                          else MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                      )
                     }
                   }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
                 if (selectedScore != null && selectedScore in 1..5) {
+                  Spacer(modifier = Modifier.height(10.dp))
                   Text(
                     text = "$selectedScore / 5 · ${SurveyScienceCatalog.scaleAnchorFor(activeCrit, selectedScore)}",
                     style = MaterialTheme.typography.labelLarge,
@@ -477,32 +507,6 @@ fun ExpressEntryScreen(
                     color = MaterialTheme.colorScheme.primary,
                     textAlign = TextAlign.Center,
                   )
-                } else {
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                  ) {
-                    Text(
-                      text = "1 · ${SurveyScienceCatalog.scaleAnchorFor(activeCrit, 1)}",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                      text = "3 · ${SurveyScienceCatalog.scaleAnchorFor(activeCrit, 3)}",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      textAlign = TextAlign.Center,
-                      modifier = Modifier.weight(0.9f),
-                    )
-                    Text(
-                      text = "5 · ${SurveyScienceCatalog.scaleAnchorFor(activeCrit, 5)}",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      textAlign = TextAlign.End,
-                      modifier = Modifier.weight(1f),
-                    )
-                  }
                 }
               }
 
@@ -837,17 +841,18 @@ private fun ExpressPostSaveScreen(
       }
     }
 
-    val durationText = closure?.let { "en ${it.completionSeconds} s ⚡" } ?: "⚡"
+    // Lot 2 #9: Remove speed timer ("en X s ⚡") and keep closure sober on low score / active N-of-1
+    val isSober = closure?.isSoberMode == true
     val streakText =
-      if ((closure?.streakDays ?: 0) > 0) " · 🔥 Série : ${closure!!.streakDays} j" else ""
+      if (!isSober && (closure?.streakDays ?: 0) > 0) " · 🔥 Série : ${closure!!.streakDays} j" else ""
     Text(
-      text = "Journée enregistrée $durationText$streakText",
+      text = "Journée enregistrée ✓$streakText",
       style = MaterialTheme.typography.titleLarge,
       fontWeight = FontWeight.Bold,
       textAlign = TextAlign.Center,
     )
 
-    if (closure != null) {
+    if (closure != null && !isSober) {
       Card(
         colors =
           CardDefaults.cardColors(
@@ -870,10 +875,12 @@ private fun ExpressPostSaveScreen(
               fontWeight = FontWeight.SemiBold,
             )
           }
-          Text(
-            text = "💡 ${closure.insightText}",
-            style = MaterialTheme.typography.bodySmall,
-          )
+          if (closure.insightText.isNotBlank()) {
+            Text(
+              text = "💡 ${closure.insightText}",
+              style = MaterialTheme.typography.bodySmall,
+            )
+          }
         }
       }
     }

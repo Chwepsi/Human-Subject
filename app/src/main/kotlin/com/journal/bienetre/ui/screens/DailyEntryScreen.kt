@@ -53,6 +53,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -110,6 +112,7 @@ import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.DailyFormFlowLogic
 import com.journal.bienetre.model.DailyQuestState
+import com.journal.bienetre.model.LifeMilestone
 import com.journal.bienetre.model.ObjectiveQuickFillHints
 import com.journal.bienetre.model.PassiveValueSuggestion
 import com.journal.bienetre.model.QuickValuePreset
@@ -249,11 +252,14 @@ fun DailyEntryScreen(
   onSetRawValue: (String, String) -> Unit,
   onClearValue: (String) -> Unit,
   onSetComment: (String) -> Unit,
+  onToggleAtypical: () -> Unit = {},
   onFlagMissingRequired: () -> Unit,
   onSaveEntry: () -> Unit,
   onStartEditing: () -> Unit,
   onCancelEditing: () -> Unit,
   onDeleteEntry: (String) -> Unit,
+  onSaveMilestone: (String, String) -> Unit = { _, _ -> },
+  onDeleteMilestone: (String) -> Unit = {},
   onOpenCriteriaTab: () -> Unit,
   onSyncPassiveSensors: () -> Unit,
   onRefreshPassiveCapabilities: () -> Unit,
@@ -280,6 +286,8 @@ fun DailyEntryScreen(
 ) {
   var showDeleteConfirm by remember { mutableStateOf(false) }
   var showPassiveDialog by remember { mutableStateOf(false) }
+  var showMilestoneDialog by remember { mutableStateOf(false) }
+  var showAllOptionalForDate by remember(uiState.selectedDateIso) { mutableStateOf(false) }
   var lastScrolledMissingId by remember(uiState.selectedDateIso) { mutableStateOf<String?>(null) }
   val scope = rememberCoroutineScope()
   val view = LocalView.current
@@ -386,6 +394,23 @@ fun DailyEntryScreen(
     )
   }
 
+  val currentMilestone = uiState.milestonesByDate[uiState.selectedDateIso]
+  if (showMilestoneDialog && uiState.existingEntry != null) {
+    MilestoneEditDialog(
+      dateLabel = formatFrenchDate(uiState.selectedDate),
+      existingMilestone = currentMilestone,
+      onSave = { title ->
+        showMilestoneDialog = false
+        onSaveMilestone(uiState.selectedDateIso, title)
+      },
+      onDelete = {
+        showMilestoneDialog = false
+        onDeleteMilestone(uiState.selectedDateIso)
+      },
+      onDismiss = { showMilestoneDialog = false },
+    )
+  }
+
   val activeSources =
     remember(uiState.passiveCapabilities) {
       listOfNotNull(
@@ -408,10 +433,21 @@ fun DailyEntryScreen(
   val showAssistantItem = hasAssistantChips || uiState.pendingUntrackedPassiveProposal.isNotEmpty()
   val catchUpGuidance = uiState.catchUpGuidance
   val showGuidedCatchUp = catchUpGuidance != null && !uiState.isEditingExisting
+  val displayedOptionalCriteria =
+    if (showAllOptionalForDate) {
+      uiState.allOptionalCriteria.ifEmpty { uiState.optionalCriteria }
+    } else {
+      uiState.optionalCriteria
+    }
+  val hiddenOptionalCount =
+    if (showAllOptionalForDate) 0 else uiState.hiddenOptionalCriteria.size
+  val totalOptionalCount =
+    uiState.allOptionalCriteria.size.takeIf { it > 0 } ?: uiState.optionalCriteria.size
+
   val showShortCatchUpBanner =
     uiState.isFormVisible && uiState.isShortCatchUpMode && uiState.selectedDate.isBefore(LocalDate.now())
-  val showOptionalSection = !showShortCatchUpBanner && uiState.optionalCriteria.isNotEmpty()
-  val showExpandOptionalButton = showShortCatchUpBanner && uiState.optionalCriteria.isNotEmpty()
+  val showOptionalSection = !showShortCatchUpBanner && (displayedOptionalCriteria.isNotEmpty() || hiddenOptionalCount > 0)
+  val showExpandOptionalButton = showShortCatchUpBanner && totalOptionalCount > 0
   val showFormMilestone = uiState.isFormVisible && uiState.analysisMilestone.sampleSize < 7
 
   val totalRequired = uiState.requiredCriteria.size
@@ -429,7 +465,8 @@ fun DailyEntryScreen(
       uiState.existingEntry,
       uiState.isEffectiveOrderRandomized,
       uiState.requiredCriteria,
-      uiState.optionalCriteria,
+      displayedOptionalCriteria,
+      hiddenOptionalCount,
       showFormMilestone,
     ) {
       buildList {
@@ -445,7 +482,7 @@ fun DailyEntryScreen(
             add("closure_card")
             add("saved_summary")
             if (uiState.analysisMilestone.nextTier != null) add("milestone_summary_banner")
-          } else if (uiState.requiredCriteria.isEmpty() && uiState.optionalCriteria.isEmpty()) {
+          } else if (uiState.requiredCriteria.isEmpty() && displayedOptionalCriteria.isEmpty() && hiddenOptionalCount == 0) {
             add("empty_criteria")
           } else {
             if (showFormMilestone) add("milestone_banner")
@@ -456,7 +493,8 @@ fun DailyEntryScreen(
             }
             if (showOptionalSection) {
               add("opt_header")
-              uiState.optionalCriteria.forEach { add("crit_${it.id}") }
+              displayedOptionalCriteria.forEach { add("crit_${it.id}") }
+              if (hiddenOptionalCount > 0) add("opt_show_more")
             } else if (showExpandOptionalButton) {
               add("expand_optional")
             }
@@ -490,7 +528,7 @@ fun DailyEntryScreen(
       val nextId =
         DailyFormFlowLogic.findNextEmptyCriterionId(
           requiredCriteria = uiState.requiredCriteria,
-          optionalCriteria = if (showShortCatchUpBanner) emptyList() else uiState.optionalCriteria,
+          optionalCriteria = if (showShortCatchUpBanner) emptyList() else displayedOptionalCriteria,
           currentCriterionId = criterion.id,
           updatedDraftValues = updatedValues,
         )
@@ -506,7 +544,7 @@ fun DailyEntryScreen(
     }
   }
 
-  val hasFormItems = uiState.requiredCriteria.isNotEmpty() || uiState.optionalCriteria.isNotEmpty()
+  val hasFormItems = uiState.requiredCriteria.isNotEmpty() || totalOptionalCount > 0
 
   Column(modifier = modifier.fillMaxSize().imePadding()) {
     CompactJournalHeader(
@@ -634,8 +672,10 @@ fun DailyEntryScreen(
           SavedEntrySummaryCard(
             entry = uiState.existingEntry!!,
             criteria = uiState.criteria,
+            milestone = currentMilestone,
             onEditClick = onStartEditing,
             onDeleteClick = { showDeleteConfirm = true },
+            onMilestoneClick = { showMilestoneDialog = true },
           )
         }
 
@@ -696,7 +736,7 @@ fun DailyEntryScreen(
                 modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable { onOpenCriteriaTab() },
               ) {
                 Text(
-                  text = "ordre du jour aléatoire",
+                  text = "alternance anti-biais",
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSecondaryContainer,
                   modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
@@ -748,8 +788,14 @@ fun DailyEntryScreen(
 
         if (showOptionalSection) {
           item(key = "opt_header") {
+            val optTitle =
+              if (hiddenOptionalCount > 0) {
+                "Facultatifs du jour (${displayedOptionalCriteria.size} / $totalOptionalCount)"
+              } else {
+                "Facultatifs (${displayedOptionalCriteria.size})"
+              }
             SectionHeader(
-              title = "Facultatifs (${uiState.optionalCriteria.size})",
+              title = optTitle,
               showCriteriaLink =
                 uiState.requiredCriteria.isEmpty() && !uiState.isEffectiveOrderRandomized,
               showExpressButton = false,
@@ -757,7 +803,7 @@ fun DailyEntryScreen(
               onOpenCriteriaTab = onOpenCriteriaTab,
             )
           }
-          items(uiState.optionalCriteria, key = { "crit_${it.id}" }) { criterion ->
+          items(displayedOptionalCriteria, key = { "crit_${it.id}" }) { criterion ->
             CriterionInputCard(
               criterion = criterion,
               rawValue = uiState.draftValues[criterion.id],
@@ -775,6 +821,28 @@ fun DailyEntryScreen(
               onDismissPassiveConflict = { onDismissPassiveConflict(criterion.id) },
             )
           }
+          if (hiddenOptionalCount > 0) {
+            item(key = "opt_show_more") {
+              Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+              ) {
+                TextButton(
+                  onClick = { showAllOptionalForDate = true },
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                  val label =
+                    if (hiddenOptionalCount == 1) "Afficher 1 autre"
+                    else "Afficher les $hiddenOptionalCount autres"
+                  Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              }
+            }
+          }
         } else if (showExpandOptionalButton) {
           item(key = "expand_optional") {
             OutlinedButton(
@@ -782,7 +850,7 @@ fun DailyEntryScreen(
               modifier = Modifier.fillMaxWidth(),
               shape = RoundedCornerShape(10.dp),
             ) {
-              Text("Afficher aussi les facultatifs (${uiState.optionalCriteria.size})")
+              Text("Afficher aussi les facultatifs ($totalOptionalCount)")
             }
           }
         }
@@ -821,21 +889,34 @@ fun DailyEntryScreen(
             )
 
             val quickTags = uiState.quickNoteTags
-            if (quickTags.isNotEmpty()) {
-              LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(quickTags, key = { "qtag_$it" }) { tag ->
-                  val present = Sprint3ZeroFrictionLogic.isQuickTagPresent(uiState.draftComment, tag)
-                  FilterChip(
-                    selected = present,
-                    onClick = {
-                      performSelectionHaptic(view)
-                      onSetComment(
-                        Sprint3ZeroFrictionLogic.appendQuickTagToNote(uiState.draftComment, tag)
-                      )
-                    },
-                    label = { Text(if (present) "✓ $tag" else "+ $tag") },
-                  )
-                }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              item(key = "qtag_atypical") {
+                FilterChip(
+                  selected = uiState.draftIsAtypical,
+                  onClick = {
+                    performSelectionHaptic(view)
+                    onToggleAtypical()
+                  },
+                  label = {
+                    Text(
+                      if (uiState.draftIsAtypical) "✓ Journée atypique"
+                      else "Journée atypique (maladie / voyage)"
+                    )
+                  },
+                )
+              }
+              items(quickTags, key = { "qtag_$it" }) { tag ->
+                val present = Sprint3ZeroFrictionLogic.isQuickTagPresent(uiState.draftComment, tag)
+                FilterChip(
+                  selected = present,
+                  onClick = {
+                    performSelectionHaptic(view)
+                    onSetComment(
+                      Sprint3ZeroFrictionLogic.appendQuickTagToNote(uiState.draftComment, tag)
+                    )
+                  },
+                  label = { Text(if (present) "✓ $tag" else "+ $tag") },
+                )
               }
             }
           }
@@ -1212,6 +1293,7 @@ private fun CriterionInputCard(
 ) {
   val view = LocalView.current
   val spec = remember(criterion) { SurveyScienceCatalog.specFor(criterion) }
+  var showAnchorPopover by remember(criterion.id) { mutableStateOf(false) }
   val isMarkedUnknown = spec.allowUnknownSkip && ValueFormatters.isUnknownMarker(rawValue)
   val isValidFilled =
     rawValue != null && ValueFormatters.isValidValue(criterion.valueType, rawValue)
@@ -1248,33 +1330,92 @@ private fun CriterionInputCard(
         val dotColor =
           if (isMissingFlagged) MaterialTheme.colorScheme.error
           else MaterialTheme.colorScheme.primary
-        Text(
-          text =
-            buildAnnotatedString {
-              append(criterion.label)
-              if (spec.shortCue.isNotBlank()) {
-                withStyle(
-                  SpanStyle(
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = FontWeight.Normal,
-                    fontSize = 12.sp,
-                  )
-                ) {
-                  append(" · ${spec.shortCue}")
+        // Lot 2 #9: Clicking or long-pressing the criterion title opens a lightweight popover
+        // with questionPrompt and the full 1..5 anchor guide on demand.
+        Box(modifier = Modifier.weight(1f)) {
+          Text(
+            text =
+              buildAnnotatedString {
+                append(criterion.label)
+                if (spec.shortCue.isNotBlank()) {
+                  withStyle(
+                    SpanStyle(
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      fontWeight = FontWeight.Normal,
+                      fontSize = 12.sp,
+                    )
+                  ) {
+                    append(" · ${spec.shortCue}")
+                  }
                 }
-              }
-              if (isRequired) {
-                withStyle(SpanStyle(color = dotColor, fontWeight = FontWeight.Bold)) {
-                  append(" •")
+                if (isRequired) {
+                  withStyle(SpanStyle(color = dotColor, fontWeight = FontWeight.Bold)) {
+                    append(" •")
+                  }
                 }
+              },
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier =
+              Modifier.clip(RoundedCornerShape(6.dp))
+                .combinedClickable(
+                  onClick = { showAnchorPopover = true },
+                  onLongClick = { showAnchorPopover = true },
+                  onClickLabel = "Afficher la question et les repères de ${criterion.label}",
+                )
+                .padding(vertical = 2.dp),
+          )
+          DropdownMenu(
+            expanded = showAnchorPopover,
+            onDismissRequest = { showAnchorPopover = false },
+          ) {
+            Column(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Text(
+                text = spec.questionPrompt.ifBlank { criterion.label },
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              if (criterion.valueType != CriterionValueType.SCALE_5 && spec.shortRationale.isNotBlank()) {
+                Text(
+                  text = spec.shortRationale,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
               }
-            },
-          style = MaterialTheme.typography.titleSmall,
-          fontWeight = FontWeight.SemiBold,
-          maxLines = 2,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f),
-        )
+            }
+            if (criterion.valueType == CriterionValueType.SCALE_5) {
+              HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+              val selectedInt = rawValue?.toIntOrNull()
+              for (score in 1..5) {
+                val anchor = SurveyScienceCatalog.scaleAnchorFor(criterion, score)
+                val isCurrent = selectedInt == score
+                DropdownMenuItem(
+                  text = {
+                    Text(
+                      text = "$score · $anchor",
+                      style = MaterialTheme.typography.bodySmall,
+                      fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                      color =
+                        if (isCurrent) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface,
+                    )
+                  },
+                  onClick = {
+                    showAnchorPopover = false
+                    performSelectionHaptic(view)
+                    onToggleDiscrete(score.toString())
+                  },
+                )
+              }
+            }
+          }
+        }
 
         Row(
           verticalAlignment = Alignment.CenterVertically,
@@ -1288,7 +1429,7 @@ private fun CriterionInputCard(
               color = MaterialTheme.colorScheme.error,
             )
           }
-          if (spec.allowUnknownSkip && !isValidFilled && !isMarkedUnknown && isRequired) {
+          if (spec.allowUnknownSkip && !isValidFilled && !isMarkedUnknown) {
             Text(
               text = "Passer",
               style = MaterialTheme.typography.labelSmall,
@@ -1670,6 +1811,42 @@ private fun EntryClosureCelebrationCard(
   closure: SaveClosureSnapshot,
   onDismiss: () -> Unit,
 ) {
+  // Lot 2 #9: No speed timer ("en X s ⚡"). On low score (<= 2/5) or active N-of-1 experiment,
+  // display a calm, neutral closure without average comparison or analytical suggestion.
+  if (closure.isSoberMode) {
+    Card(
+      colors =
+        CardDefaults.cardColors(
+          containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+        ),
+      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "Journée enregistrée ✓",
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.onSurface,
+          modifier = Modifier.weight(1f),
+        )
+        IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
+          Icon(
+            imageVector = Icons.Filled.Close,
+            contentDescription = "Fermer le message de clôture",
+            modifier = Modifier.size(16.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+    }
+    return
+  }
+
   Card(
     colors =
       CardDefaults.cardColors(
@@ -1693,7 +1870,7 @@ private fun EntryClosureCelebrationCard(
             " · 🔥 Série : ${closure.streakDays} $dayWord"
           } else ""
         Text(
-          text = "✅ Journée enregistrée en ${closure.completionSeconds} s ⚡$streakPart",
+          text = "Journée enregistrée ✓$streakPart",
           style = MaterialTheme.typography.titleSmall,
           fontWeight = FontWeight.Bold,
           color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -1721,16 +1898,18 @@ private fun EntryClosureCelebrationCard(
         )
       }
 
-      Surface(
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
-        shape = RoundedCornerShape(10.dp),
-      ) {
-        Text(
-          text = "💡 ${closure.insightText}",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurface,
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-        )
+      if (closure.insightText.isNotBlank()) {
+        Surface(
+          color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+          shape = RoundedCornerShape(10.dp),
+        ) {
+          Text(
+            text = "💡 ${closure.insightText}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+          )
+        }
       }
     }
   }
@@ -2626,8 +2805,10 @@ private fun ObjectiveQuickFillChipsRow(
 private fun SavedEntrySummaryCard(
   entry: DailyEntry,
   criteria: List<Criterion>,
+  milestone: LifeMilestone? = null,
   onEditClick: () -> Unit,
   onDeleteClick: () -> Unit,
+  onMilestoneClick: () -> Unit = {},
 ) {
   val criteriaMap = remember(criteria) { criteria.associateBy { it.id } }
   val orderedValues =
@@ -2665,6 +2846,7 @@ private fun SavedEntrySummaryCard(
             tint = MaterialTheme.colorScheme.onPrimaryContainer,
           )
         }
+        val filledCount = orderedValues.count { (_, raw) -> !ValueFormatters.isUnknownMarker(raw) }
         Column {
           Text(
             text = "Journée enregistrée ✓",
@@ -2673,9 +2855,24 @@ private fun SavedEntrySummaryCard(
             color = MaterialTheme.colorScheme.primary,
           )
           Text(
-            text = "Entrée unique validée (${orderedValues.size} critère(s) renseigné(s))",
+            text = "Entrée unique validée ($filledCount critère(s) renseigné(s))",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+
+      if (entry.metadata.isAtypical) {
+        Surface(
+          color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+          shape = RoundedCornerShape(8.dp),
+        ) {
+          Text(
+            text = "Journée atypique · pondération réduite en analyse (×0,25)",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onTertiaryContainer,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
           )
         }
       }
@@ -2695,7 +2892,20 @@ private fun SavedEntrySummaryCard(
           )
           Spacer(modifier = Modifier.width(8.dp))
           val formatted = ValueFormatters.formatForDisplay(criterion, rawVal)
-          if (criterion.valueType == CriterionValueType.SCALE_5) {
+          if (ValueFormatters.isUnknownMarker(rawVal)) {
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceVariant,
+              shape = RoundedCornerShape(8.dp),
+            ) {
+              Text(
+                text = formatted,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+              )
+            }
+          } else if (criterion.valueType == CriterionValueType.SCALE_5) {
             val scoreInt = rawVal.toIntOrNull() ?: 3
             Surface(
               color = themedScoreSoftBackgroundColor(scoreInt),
@@ -2739,17 +2949,43 @@ private fun SavedEntrySummaryCard(
         }
       }
 
-      val meta = entry.metadata
-      if (meta.submittedAtEpochMs > 0L && meta.activeDurationMs > 0L) {
-        val totalSecs = (meta.activeDurationMs / 1000.0).toInt().coerceAtLeast(1)
-        val durationLabel =
-          if (totalSecs < 60) "$totalSecs s"
-          else "${totalSecs / 60} min ${totalSecs % 60} s"
-        Text(
-          text = "Remplie en $durationLabel ⚡",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+      // Lot 2 #6: Optional life milestone marker on a saved day
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (milestone != null) {
+          Surface(
+            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(8.dp),
+            modifier =
+              Modifier.weight(1f)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { onMilestoneClick() },
+          ) {
+            Text(
+              text = "📍 Jalon : ${milestone.title}",
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colorScheme.onTertiaryContainer,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+          }
+        } else {
+          TextButton(
+            onClick = onMilestoneClick,
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+          ) {
+            Text(
+              text = "📍 Marquer comme jalon",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
       }
 
       Spacer(modifier = Modifier.height(4.dp))
@@ -2934,6 +3170,58 @@ private fun PassiveCollectionDialog(
     },
     dismissButton = {
       TextButton(onClick = onDismiss) { Text("Fermer") }
+    },
+  )
+}
+
+@Composable
+private fun MilestoneEditDialog(
+  dateLabel: String,
+  existingMilestone: LifeMilestone?,
+  onSave: (String) -> Unit,
+  onDelete: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  var title by remember(existingMilestone) { mutableStateOf(existingMilestone?.title.orEmpty()) }
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(if (existingMilestone != null) "Modifier le jalon" else "Marquer comme jalon") },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+          text =
+            "Un jalon ($dateLabel) s'affiche comme un repère vertical sur votre courbe temporelle avec comparaison automatique Avant / Après.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedTextField(
+          value = title,
+          onValueChange = { title = it },
+          label = { Text("Titre du jalon") },
+          placeholder = { Text("Ex. Nouveau rythme, Reprise sport, Vacances...") },
+          singleLine = true,
+          keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onSave(title) },
+        enabled = title.trim().isNotEmpty(),
+      ) {
+        Text("Enregistrer")
+      }
+    },
+    dismissButton = {
+      Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (existingMilestone != null) {
+          TextButton(onClick = onDelete) {
+            Text("Retirer", color = MaterialTheme.colorScheme.error)
+          }
+        }
+        TextButton(onClick = onDismiss) { Text("Annuler") }
+      }
     },
   )
 }

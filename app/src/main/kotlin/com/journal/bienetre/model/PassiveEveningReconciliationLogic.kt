@@ -34,9 +34,20 @@ object PassiveEveningReconciliationLogic {
   /** Minimum cumulative increase (5 min) before updating `temps_ecran` / `duree_sport` at J+1. */
   private const val MIN_DURATION_DELTA_MINUTES: Int = 5
 
-  private val cumulativeDurationIds = setOf("temps_ecran", "duree_sport")
-  private val cumulativeNumberIds = setOf("pas", "hydratation", "apports_kcal")
-  private val fillIfEmptyPassiveIds = setOf("ensoleillement", "temperature_ext", "duree_sommeil", "heure_coucher", "heure_lever", "fc_repos")
+  private val cumulativeDurationIds = setOf("temps_ecran", "duree_sport", "ecran_social")
+  private val cumulativeNumberIds = setOf("pas", "hydratation", "apports_kcal", "deverrouillages")
+  private val fillIfEmptyPassiveIds =
+    setOf(
+      "ensoleillement",
+      "temperature_ext",
+      "duree_sommeil",
+      "heure_coucher",
+      "heure_lever",
+      "fc_repos",
+      "vfc_hrv",
+      "variation_pression",
+      "precipitations",
+    )
 
   /**
    * Evaluates whether the user had meaningful non-journal screen usage before sleep for [entryDate].
@@ -186,5 +197,62 @@ object PassiveEveningReconciliationLogic {
       updatedEntry = existingEntry.copy(values = updatedValues),
       changedCriterionIds = changedIds,
     )
+  }
+
+  /**
+   * Computes total social/video foreground duration (minutes) from UsageStats intervals using a
+   * package classifier (e.g. `ApplicationInfo.category in {CATEGORY_SOCIAL, CATEGORY_VIDEO}`).
+   */
+  fun computeCategorizedScreenMinutes(
+    intervals: List<ForegroundScreenInterval>,
+    isTargetCategory: (String) -> Boolean,
+  ): Int {
+    var totalMs = 0L
+    val cache = HashMap<String, Boolean>()
+    for (iv in intervals) {
+      if (iv.endMs <= iv.startMs) continue
+      val match = cache.getOrPut(iv.packageName) { isTargetCategory(iv.packageName) }
+      if (match) {
+        totalMs += (iv.endMs - iv.startMs)
+      }
+    }
+    return (totalMs / 60_000L).toInt().coerceIn(0, 1440)
+  }
+
+  /**
+   * Computes 24-hour atmospheric pressure change (`mean(targetDate) - mean(targetDate - 1)` in hPa)
+   * from Open-Meteo hourly timestamp/value pairs. Returns null if either day has fewer than 6 valid
+   * hourly readings.
+   */
+  fun computePressureDeltaHpa(
+    targetDateIso: String,
+    previousDateIso: String,
+    hourlyTimestamps: List<String>,
+    hourlyPressures: List<Double?>,
+  ): Double? {
+    val size = minOf(hourlyTimestamps.size, hourlyPressures.size)
+    if (size == 0) return null
+    var sumToday = 0.0
+    var countToday = 0
+    var sumPrev = 0.0
+    var countPrev = 0
+    for (i in 0 until size) {
+      val pressure = hourlyPressures[i] ?: continue
+      if (!pressure.isFinite()) continue
+      val ts = hourlyTimestamps[i]
+      when {
+        ts.startsWith(targetDateIso) -> {
+          sumToday += pressure
+          countToday++
+        }
+        ts.startsWith(previousDateIso) -> {
+          sumPrev += pressure
+          countPrev++
+        }
+      }
+    }
+    if (countToday < 6 || countPrev < 6) return null
+    val delta = (sumToday / countToday) - (sumPrev / countPrev)
+    return kotlin.math.round(delta * 10.0) / 10.0
   }
 }

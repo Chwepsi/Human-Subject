@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -67,7 +68,9 @@ import com.journal.bienetre.analytics.DetectedBias
 import com.journal.bienetre.analytics.EffectShape
 import com.journal.bienetre.analytics.ExperimentCandidateSuggestion
 import com.journal.bienetre.analytics.FactorInfluence
+import com.journal.bienetre.analytics.HabitChangePoint
 import com.journal.bienetre.analytics.MediationInsight
+import com.journal.bienetre.analytics.MilestoneImpactSummary
 import com.journal.bienetre.analytics.MultiDayDynamicsReport
 import com.journal.bienetre.analytics.NOf1EvaluationResult
 import com.journal.bienetre.analytics.NaturalLanguageSection
@@ -281,6 +284,7 @@ fun AnalysisScreen(
             TemporalTrendChartCard(
               criterion = report.targetCriterion,
               summary = report.temporalSummary,
+              milestoneImpacts = report.habitEvolutionReport?.milestoneImpacts.orEmpty(),
             )
           }
 
@@ -346,6 +350,17 @@ fun AnalysisScreen(
         }
 
         AnalysisSubTab.DYNAMICS_SURPRISES -> {
+          val majorChangePoints =
+            report.habitEvolutionReport?.changePoints?.take(2).orEmpty()
+          if (majorChangePoints.isNotEmpty()) {
+            item {
+              HabitChangePointsCard(
+                changePoints = majorChangePoints,
+                onOpenDate = { dateStr -> onOpenDateInJournal(LocalDate.parse(dateStr)) },
+              )
+            }
+          }
+
           if (report.thresholdInsights.isNotEmpty()) {
             item {
               SectionTitle(
@@ -526,6 +541,23 @@ private fun PlainAnalysisSummaryCard(
             Text(
               text = sentence,
               style = MaterialTheme.typography.bodyMedium,
+              modifier = Modifier.weight(1f),
+            )
+          }
+        }
+        // Lot 2 #6: 1 dedicated line in Summary when a major habit regime shift is recent
+        if (!summary.recentChangePointLine.isNullOrBlank()) {
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
+          ) {
+            Text(text = "🔄")
+            Text(
+              text = summary.recentChangePointLine,
+              style = MaterialTheme.typography.bodySmall,
+              fontWeight = FontWeight.Medium,
+              color = MaterialTheme.colorScheme.primary,
               modifier = Modifier.weight(1f),
             )
           }
@@ -781,7 +813,7 @@ private fun RigorScoreCard(
         )
       }
       Text(
-        text = "Plus rigoureux, un peu plus lent · ordre figé dès le début de la saisie",
+        text = "Alternance douce Cible ↔ Médiateurs après les faits · ordre figé dès le début de la saisie",
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
@@ -1017,11 +1049,13 @@ private fun InsufficientDataCard(
 private fun TemporalTrendChartCard(
   criterion: Criterion,
   summary: TemporalSummary,
+  milestoneImpacts: List<MilestoneImpactSummary> = emptyList(),
 ) {
   val points = summary.dailySeries
   val primaryColor = MaterialTheme.colorScheme.primary
   val secondaryColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
   val dotColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+  val milestoneColor = MaterialTheme.colorScheme.tertiary
 
   Card(
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1050,6 +1084,29 @@ private fun TemporalTrendChartCard(
       }
 
       if (points.size >= 2) {
+        val parsedPointDates =
+          remember(points) {
+            points.mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }
+          }
+        val firstEpoch = parsedPointDates.firstOrNull()?.toEpochDay()
+        val lastEpoch = parsedPointDates.lastOrNull()?.toEpochDay()
+        val milestoneFractions =
+          remember(milestoneImpacts, firstEpoch, lastEpoch) {
+            if (firstEpoch == null || lastEpoch == null || lastEpoch <= firstEpoch) {
+              emptyList()
+            } else {
+              milestoneImpacts.mapNotNull { imp ->
+                val d = runCatching { LocalDate.parse(imp.milestone.date) }.getOrNull() ?: return@mapNotNull null
+                val ep = d.toEpochDay()
+                if (ep in firstEpoch..lastEpoch) {
+                  ((ep - firstEpoch).toFloat() / (lastEpoch - firstEpoch).toFloat()).coerceIn(0f, 1f)
+                } else {
+                  null
+                }
+              }
+            }
+          }
+
         Canvas(modifier = Modifier.fillMaxWidth().height(130.dp)) {
           val rawVals = points.map { it.rawValue }
           val maVals = points.map { it.movingAverage7d }
@@ -1076,6 +1133,24 @@ private fun TemporalTrendChartCard(
             end = Offset(width, height / 2f),
             strokeWidth = 1.5f,
           )
+
+          // Lot 2 #6: Vertical milestone markers on the temporal chart
+          val dashEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+          milestoneFractions.forEach { frac ->
+            val mx = frac * width
+            drawLine(
+              color = milestoneColor,
+              start = Offset(mx, 4f),
+              end = Offset(mx, height - 4f),
+              strokeWidth = 2.5f,
+              pathEffect = dashEffect,
+            )
+            drawCircle(
+              color = milestoneColor,
+              radius = 5f,
+              center = Offset(mx, 8f),
+            )
+          }
 
           val rawPath = Path()
           points.forEachIndexed { idx, pt ->
@@ -1141,6 +1216,84 @@ private fun TemporalTrendChartCard(
           value = String.format(Locale.FRANCE, "%+.2f", summary.slopePer30Days),
           modifier = Modifier.weight(1f),
         )
+      }
+
+      if (milestoneImpacts.isNotEmpty()) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text(
+            text = "Jalons (comparaison Avant / Après)",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.tertiary,
+          )
+          milestoneImpacts.take(3).forEach { imp ->
+            Text(
+              text = "📍 ${imp.summaryFr}",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun HabitChangePointsCard(
+  changePoints: List<HabitChangePoint>,
+  onOpenDate: (String) -> Unit,
+) {
+  Card(
+    colors =
+      CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+      ),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Text(
+        text = "Ruptures d'habitudes détectées",
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurface,
+      )
+      Text(
+        text = "Expériences naturelles repérées automatiquement (fenêtre minimale 10 j)",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      changePoints.forEach { cp ->
+        Surface(
+          color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+          shape = RoundedCornerShape(10.dp),
+          modifier =
+            Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(10.dp))
+              .clickable { onOpenDate(cp.changeDate) },
+        ) {
+          Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+          ) {
+            Text(
+              text = "🔄 ${cp.summaryFr}",
+              style = MaterialTheme.typography.bodySmall,
+              fontWeight = FontWeight.Medium,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+              text = "Avant (${cp.beforeDays} j) : ${cp.beforeDisplay} → Après (${cp.afterDays} j) : ${cp.afterDisplay}",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
       }
     }
   }
@@ -2025,8 +2178,14 @@ private fun ExperimentEvaluationCard(
       ) {
         Column(modifier = Modifier.weight(1f)) {
           Text(text = exp.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+          val adherenceLabel =
+            if (evalRes.verifiedAdherenceDays > 0) {
+              "Observance ${evalRes.adherencePercent} % (${evalRes.verifiedAdherenceDays} j)"
+            } else {
+              "Observance non vérifiée"
+            }
           Text(
-            text = "${exp.startDate} · ${exp.durationDays} j · Observance ${evalRes.adherencePercent} %",
+            text = "${exp.startDate} · ${exp.durationDays} j · $adherenceLabel",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )

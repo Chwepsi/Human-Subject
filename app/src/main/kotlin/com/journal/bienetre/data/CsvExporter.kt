@@ -6,6 +6,7 @@ import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.EntryMetadata
 import com.journal.bienetre.model.EntryMode
+import com.journal.bienetre.model.SurveyScienceCatalog
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.model.ValueFormatters
 import java.text.Normalizer
@@ -71,6 +72,7 @@ object CsvExporter {
       "meta_ordre_contrebalance",
       "meta_capteurs_passifs",
       "meta_mode_saisie",
+      "meta_journee_atypique",
     )
 
   fun generateCsv(
@@ -96,23 +98,35 @@ object CsvExporter {
       val row = buildList {
         add(entry.date)
         columns.forEach { criterion ->
-          add(entry.values[criterion.id] ?: "")
+          val raw = entry.values[criterion.id] ?: ""
+          val cell =
+            if (ValueFormatters.isUnknownMarker(raw)) {
+              if (includeMetadata) "NA" else ""
+            } else {
+              raw
+            }
+          add(cell)
         }
         add(entry.comment)
         if (includeMetadata) {
           val m = entry.metadata
-          if (m.submittedAtEpochMs > 0L) {
-            add(String.format(Locale.ROOT, "%.1f", m.retrospectiveDelayHours))
-            add(
-              if (m.submitMinutesOfDay in 0..1439) ValueFormatters.minutesToHhMm(m.submitMinutesOfDay)
-              else ""
-            )
-            add(((m.activeDurationMs / 100.0).roundToInt() / 10.0).toString())
-            add(m.interactionCount.toString())
-            add(m.editCount.toString())
-            add(if (m.orderCounterbalanced) "1" else "0")
-            add(m.passiveSensorCount.toString())
-            add(m.entryMode.wireValue)
+          if (m.submittedAtEpochMs > 0L || m.isAtypical) {
+            if (m.submittedAtEpochMs > 0L) {
+              add(String.format(Locale.ROOT, "%.1f", m.retrospectiveDelayHours))
+              add(
+                if (m.submitMinutesOfDay in 0..1439) ValueFormatters.minutesToHhMm(m.submitMinutesOfDay)
+                else ""
+              )
+              add(((m.activeDurationMs / 100.0).roundToInt() / 10.0).toString())
+              add(m.interactionCount.toString())
+              add(m.editCount.toString())
+              add(if (m.orderCounterbalanced) "1" else "0")
+              add(m.passiveSensorCount.toString())
+              add(m.entryMode.wireValue)
+            } else {
+              repeat(metaColumns.size - 1) { add("") }
+            }
+            add(if (m.isAtypical) "1" else "0")
           } else {
             repeat(metaColumns.size) { add("") }
           }
@@ -149,6 +163,7 @@ object CsvExporter {
     val metaOrderIdx = header.indexOf("meta_ordre_contrebalance")
     val metaPassiveIdx = header.indexOf("meta_capteurs_passifs")
     val metaModeIdx = header.indexOf("meta_mode_saisie")
+    val metaAtypicalIdx = header.indexOf("meta_journee_atypique")
     val criteriaById = existingCriteria.associateBy { it.id }
 
     val entries = mutableListOf<DailyEntry>()
@@ -164,6 +179,12 @@ object CsvExporter {
         val criterion = criteriaById[colId] ?: continue
         val rawCell = row.getOrNull(colIdx)?.trim().orEmpty()
         if (rawCell.isEmpty()) continue
+        if (rawCell.equals("NA", ignoreCase = true) || ValueFormatters.isUnknownMarker(rawCell)) {
+          if (SurveyScienceCatalog.specFor(criterion).allowUnknownSkip) {
+            values[colId] = ValueFormatters.UNKNOWN_VALUE_MARKER
+          }
+          continue
+        }
         val normalized = ValueFormatters.normalizeRawValue(criterion.valueType, rawCell)
         if (normalized != null) {
           values[colId] = normalized
@@ -190,12 +211,14 @@ object CsvExporter {
       val parsedEntryMode =
         if (metaModeIdx >= 0) row.getOrNull(metaModeIdx)?.trim()?.takeIf { it.isNotEmpty() }?.let { EntryMode.fromWire(it) }
         else null
+      val parsedAtypical =
+        if (metaAtypicalIdx >= 0) row.getOrNull(metaAtypicalIdx)?.trim() == "1" else false
 
       val hasMeta = parsedDelay != null || parsedMins != null || parsedDurMs != null || parsedEntryMode != null
       val metadata =
-        if (hasMeta) {
+        if (hasMeta || parsedAtypical) {
           EntryMetadata(
-            submittedAtEpochMs = System.currentTimeMillis(),
+            submittedAtEpochMs = if (hasMeta) System.currentTimeMillis() else 0L,
             activeDurationMs = parsedDurMs ?: 0L,
             interactionCount = parsedInter ?: 0,
             editCount = parsedEdits ?: 0,
@@ -204,6 +227,7 @@ object CsvExporter {
             orderCounterbalanced = parsedOrder,
             passiveSensorCount = parsedPassive ?: 0,
             entryMode = parsedEntryMode ?: EntryMode.FULL,
+            isAtypical = parsedAtypical,
           )
         } else {
           EntryMetadata()
@@ -292,7 +316,7 @@ object CsvExporter {
   fun computeCorrelations(
     criteria: List<Criterion>,
     entries: List<DailyEntry>,
-    minSharedDays: Int = 3,
+    minSharedDays: Int = 7,
   ): List<CorrelationResult> {
     val columns =
       activeCsvColumns(criteria, entries).filter { it.valueType.isQuantitative }
@@ -359,6 +383,8 @@ object CsvExporter {
       }
     }
 
-    return results.sortedByDescending { abs(it.coefficient) }
+    return results.sortedByDescending {
+      abs(it.coefficient) * (it.sharedDays.toDouble() / (it.sharedDays + 6.0))
+    }
   }
 }

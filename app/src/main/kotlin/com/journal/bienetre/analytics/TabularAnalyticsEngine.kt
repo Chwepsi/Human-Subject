@@ -4,6 +4,7 @@ import com.journal.bienetre.model.CausalRole
 import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.CriterionValueType
 import com.journal.bienetre.model.DailyEntry
+import com.journal.bienetre.model.LifeMilestone
 import com.journal.bienetre.model.NOf1Experiment
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.model.ValueFormatters
@@ -14,12 +15,14 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
@@ -95,6 +98,7 @@ object TabularAnalyticsEngine {
     todayDraftValues: Map<String, String> = emptyMap(),
     simulatorOverrides: Map<String, String> = emptyMap(),
     experiments: List<NOf1Experiment> = emptyList(),
+    milestones: List<LifeMilestone> = emptyList(),
   ): TabularRegressionReport {
     val targetCriterion =
       criteria.firstOrNull { it.id == targetCriterionId && it.valueType.isQuantitative }
@@ -111,6 +115,14 @@ object TabularAnalyticsEngine {
         val entriesMap = entries.associateBy { it.date }
         SurpriseAndNOf1Engine.evaluateExperiment(exp, criteria, entriesMap)
       }
+
+    val habitEvolutionReport =
+      HabitEvolutionEngine.analyze(
+        criteria = criteria,
+        entries = entries,
+        targetCriterion = targetCriterion,
+        milestones = milestones,
+      )
 
     if (n < 7 || temporalSummary.stdDev < 1e-6) {
       val report =
@@ -131,6 +143,7 @@ object TabularAnalyticsEngine {
           biasAudit = preliminaryAudit,
           includeMediatorsInModel = includeMediatorsInModel,
           experimentEvaluations = experimentEvals,
+          habitEvolutionReport = habitEvolutionReport,
         )
       return report.copy(
         naturalLanguageParagraphs = NaturalLanguageInsightEngine.generate(report)
@@ -144,7 +157,7 @@ object TabularAnalyticsEngine {
         else -> ReliabilityTier.HIGH
       }
 
-    // Recency exponential weights (half-life 120 days) * paradata quality weights when debiased
+    // Recency exponential weights (half-life 120 days) * paradata quality weights * atypical day weight (0.25)
     val maxDate = parsedTargetAll.last().date
     val rawWeights =
       DoubleArray(n) { idx ->
@@ -156,7 +169,8 @@ object TabularAnalyticsEngine {
           } else {
             1.0
           }
-        wRecency * wQuality
+        val wAtypical = if (parsedTargetAll[idx].entry.metadata.isAtypical) 0.25 else 1.0
+        wRecency * wQuality * wAtypical
       }
     val sumW = rawWeights.sum().coerceAtLeast(1e-9)
     val weights = DoubleArray(n) { rawWeights[it] * (n / sumW) }
@@ -176,7 +190,10 @@ object TabularAnalyticsEngine {
       criteria.filter {
         it.id != targetCriterion.id &&
           (it.trackingMode != TrackingMode.NONE ||
-            entries.any { entry -> !entry.values[it.id].isNullOrBlank() })
+            entries.any { entry ->
+              val raw = entry.values[it.id]
+              !raw.isNullOrBlank() && !ValueFormatters.isUnknownMarker(raw)
+            })
       }
 
     // Pillar 1: Causal hierarchy filtering (LEVER -> MEDIATOR -> OUTCOME) to avoid overcontrol bias
@@ -195,7 +212,10 @@ object TabularAnalyticsEngine {
                   val m = unwrappedAllValues[c.id].orEmpty()
                   parsedTargetAll.count { row -> m[row.date] != null } >= minObs
                 } else {
-                  parsedTargetAll.count { row -> !row.entry.values[c.id].isNullOrBlank() } >= max(5, n / 4)
+                  parsedTargetAll.count { row ->
+                    val raw = row.entry.values[c.id]
+                    !raw.isNullOrBlank() && !ValueFormatters.isUnknownMarker(raw)
+                  } >= max(5, n / 4)
                 }
               }
             if (hasUsableLevers) {
@@ -252,7 +272,11 @@ object TabularAnalyticsEngine {
           if (col != null) features.add(col)
         }
       } else if (crit.valueType == CriterionValueType.TEXT) {
-        val rawTexts = parsedTargetAll.map { it.entry.values[crit.id]?.trim().orEmpty() }
+        val rawTexts =
+          parsedTargetAll.map {
+            val trimmed = it.entry.values[crit.id]?.trim().orEmpty()
+            if (ValueFormatters.isUnknownMarker(trimmed)) "" else trimmed
+          }
         val minCatCount = max(3, n / 15)
         val grouped =
           rawTexts
@@ -342,7 +366,9 @@ object TabularAnalyticsEngine {
       lagCandidates.sortedByDescending { it.first }.take(5).forEach { features.add(it.second) }
     }
 
-    // 2b. Multi-day derived dynamics (cumulative debt 3d & circadian irregularity 7d) when N >= 14
+    // 2b. Multi-day derived dynamics (cumulative debt 3d, circadian irregularity 7d,
+    // plus generalized 3d/7d rolling aggregates, J-2 lags, and delta vs 7d baseline screened via FDR)
+    val detrendedForMulti = detrendLinearly(parsedTargetAll, yStd)
     val multiDayPrep =
       AsymmetricAndNonLinearEngine.prepareMultiDayFeatures(
         parsedRows = parsedTargetAll,
@@ -350,12 +376,13 @@ object TabularAnalyticsEngine {
         unwrappedAllValues = unwrappedAllValues,
         weights = weights,
         excludedBackfillDates = excludedBackfillDates,
+        detrendedY = detrendedForMulti,
       )
-    val detrendedForMulti = detrendLinearly(parsedTargetAll, yStd)
     multiDayPrep.derivedFeatures
       .filter { col -> abs(weightedCorrelation(col.standardized, detrendedForMulti, weights)) >= 0.10 }
       .take(4)
       .forEach { features.add(it) }
+    multiDayPrep.screenedGeneralizedFeatures.forEach { features.add(it) }
 
     // 3. Temporal control covariates (secular trend, weekend, AR(1) inertia)
     val minDate = parsedTargetAll.first().date
@@ -395,6 +422,78 @@ object TabularAnalyticsEngine {
       weights = weights,
       penaltyMultiplier = 1.2,
     )?.let { features.add(it) }
+
+    // Lot 3 #11: Fine day-of-week controls (Monday & Friday) when N >= 35
+    if (n >= 35) {
+      val rawMonday =
+        DoubleArray(n) { idx ->
+          if (parsedTargetAll[idx].date.dayOfWeek == DayOfWeek.MONDAY) 1.0 else 0.0
+        }
+      buildStandardizedColumn(
+        key = "ctrl_monday",
+        criterion = null,
+        displayLabel = "Effet lundi",
+        role = FeatureRole.CONTROL_WEEKEND,
+        categoryValue = null,
+        rawValues = rawMonday,
+        mask = BooleanArray(n) { true },
+        weights = weights,
+        penaltyMultiplier = 1.8,
+      )?.let { features.add(it) }
+
+      val rawFriday =
+        DoubleArray(n) { idx ->
+          if (parsedTargetAll[idx].date.dayOfWeek == DayOfWeek.FRIDAY) 1.0 else 0.0
+        }
+      buildStandardizedColumn(
+        key = "ctrl_friday",
+        criterion = null,
+        displayLabel = "Effet vendredi",
+        role = FeatureRole.CONTROL_WEEKEND,
+        categoryValue = null,
+        rawValues = rawFriday,
+        mask = BooleanArray(n) { true },
+        weights = weights,
+        penaltyMultiplier = 1.8,
+      )?.let { features.add(it) }
+    }
+
+    // Lot 3 #11: Seasonal harmonic pair (sin, cos of day-of-year) when history spans >= 90 days
+    if (spanDays >= 90.0) {
+      val rawSeasonSin =
+        DoubleArray(n) { idx ->
+          val theta = 2.0 * PI * (parsedTargetAll[idx].date.dayOfYear - 1).toDouble() / 365.25
+          sin(theta)
+        }
+      buildStandardizedColumn(
+        key = "ctrl_season_sin",
+        criterion = null,
+        displayLabel = "Saisonnalité (sin)",
+        role = FeatureRole.CONTROL_TREND,
+        categoryValue = null,
+        rawValues = rawSeasonSin,
+        mask = BooleanArray(n) { true },
+        weights = weights,
+        penaltyMultiplier = 1.8,
+      )?.let { features.add(it) }
+
+      val rawSeasonCos =
+        DoubleArray(n) { idx ->
+          val theta = 2.0 * PI * (parsedTargetAll[idx].date.dayOfYear - 1).toDouble() / 365.25
+          cos(theta)
+        }
+      buildStandardizedColumn(
+        key = "ctrl_season_cos",
+        criterion = null,
+        displayLabel = "Saisonnalité (cos)",
+        role = FeatureRole.CONTROL_TREND,
+        categoryValue = null,
+        rawValues = rawSeasonCos,
+        mask = BooleanArray(n) { true },
+        weights = weights,
+        penaltyMultiplier = 1.8,
+      )?.let { features.add(it) }
+    }
 
     // AR(1) target inertia (excluding simultaneous backfill pairs when debiased)
     val targetMap = parsedTargetAll.associate { it.date to it.targetValue }
@@ -474,11 +573,47 @@ object TabularAnalyticsEngine {
         )?.let { features.add(it) }
       }
 
-      for (critId in preliminaryAudit.informativeMissingCriteriaIds) {
-        val obsRaw =
+      val nonFullModeCount =
+        parsedTargetAll.count {
+          val mode = it.entry.metadata.entryMode
+          mode == com.journal.bienetre.model.EntryMode.WIDGET ||
+            mode == com.journal.bienetre.model.EntryMode.EXPRESS
+        }
+      if (n > 0 && nonFullModeCount.toDouble() / n >= 0.15) {
+        val modeRaw =
           DoubleArray(n) { idx ->
-            if (parsedTargetAll[idx].entry.values[critId].isNullOrBlank()) 0.0 else 1.0
+            val mode = parsedTargetAll[idx].entry.metadata.entryMode
+            if (
+              mode == com.journal.bienetre.model.EntryMode.WIDGET ||
+                mode == com.journal.bienetre.model.EntryMode.EXPRESS
+            ) {
+              1.0
+            } else {
+              0.0
+            }
           }
+        buildStandardizedColumn(
+          key = "ctrl_entry_mode_widget",
+          criterion = null,
+          displayLabel = "Mode express / widget",
+          role = FeatureRole.CONTROL_PARADATA,
+          categoryValue = null,
+          rawValues = modeRaw,
+          mask = BooleanArray(n) { true },
+          weights = weights,
+          penaltyMultiplier = 1.5,
+        )?.let { features.add(it) }
+      }
+
+      for (critId in preliminaryAudit.informativeMissingCriteriaIds) {
+        val obsRaw = DoubleArray(n) { Double.NaN }
+        val obsMask = BooleanArray(n)
+        for (idx in 0 until n) {
+          val raw = parsedTargetAll[idx].entry.values[critId]
+          if (ValueFormatters.isUnknownMarker(raw)) continue
+          obsRaw[idx] = if (raw.isNullOrBlank()) 0.0 else 1.0
+          obsMask[idx] = true
+        }
         buildStandardizedColumn(
           key = "ctrl_obs_$critId",
           criterion = null,
@@ -486,7 +621,7 @@ object TabularAnalyticsEngine {
           role = FeatureRole.CONTROL_PARADATA,
           categoryValue = null,
           rawValues = obsRaw,
-          mask = BooleanArray(n) { true },
+          mask = obsMask,
           weights = weights,
           penaltyMultiplier = 1.8,
         )?.let { features.add(it) }
@@ -569,6 +704,7 @@ object TabularAnalyticsEngine {
           includeMediatorsInModel = includeMediatorsInModel,
           excludedMediatorCount = excludedMediatorCount,
           experimentEvaluations = experimentEvals,
+          habitEvolutionReport = habitEvolutionReport,
         )
       return report.copy(
         naturalLanguageParagraphs = NaturalLanguageInsightEngine.generate(report)
@@ -692,21 +828,40 @@ object TabularAnalyticsEngine {
         optimalRawValue ?: recommendObservedValue(crit, feat, obsVals, betaLin, goalSign)
       val originTag =
         when {
+          feat.key.startsWith("lag2_") -> "Avant-veille J-2"
           feat.role == FeatureRole.ACTIONABLE_LAGGED -> "Veille J-1"
+          feat.key.startsWith("delta7_") -> "Écart vs 7 j"
+          feat.key.startsWith("freq7_") -> "Fréquence 7 j"
+          feat.key.startsWith("cum3_") -> "Cumul 3 j"
           feat.key.startsWith("debt3_") -> "Dette 3 j"
           feat.key.startsWith("circ_") -> "Irrégularité 7 j"
           else -> "Jour J"
         }
       val recommendedDisplay =
         if (feat.role == FeatureRole.ACTIONABLE_MULTIDAY) {
-          if (feat.key.startsWith("circ_")) "Écart ≤ ±0,8h" else "Minimiser le déficit"
+          when {
+            feat.key.startsWith("circ_") -> "Écart ≤ ±0,8h"
+            feat.key.startsWith("delta7_") ->
+              if (betaLin * goalSign >= 0.0) "Au-dessus de sa moyenne 7 j" else "En dessous de sa moyenne 7 j"
+            feat.key.startsWith("freq7_") ->
+              if (betaLin * goalSign >= 0.0) "Fréquence élevée (7 j)" else "Fréquence réduite (7 j)"
+            feat.key.startsWith("cum3_") ->
+              if (betaLin * goalSign >= 0.0) "Maintenir sur 3 j" else "Alléger sur 3 j"
+            else -> "Minimiser le déficit"
+          }
         } else {
           formatRecommendedDisplay(crit, feat, recommendedValue, betaLin, goalSign, detectedShape)
         }
       val currentAvgDisplay =
-        if (feat.key.startsWith("circ_")) String.format(Locale.FRANCE, "±%.1fh", feat.meanW)
-        else if (feat.key == "debt3_inactivite") String.format(Locale.FRANCE, "%.1f j / 3", feat.meanW)
-        else formatAverageDisplay(crit, feat)
+        when {
+          feat.key.startsWith("circ_") -> String.format(Locale.FRANCE, "±%.1fh", feat.meanW)
+          feat.key == "debt3_inactivite" -> String.format(Locale.FRANCE, "%.1f j / 3", feat.meanW)
+          feat.key.startsWith("freq7_") -> "${(feat.meanW * 100.0).roundToInt()} %"
+          feat.key.startsWith("delta7_") -> String.format(Locale.FRANCE, "%+.2f", feat.meanW)
+          feat.key.startsWith("cum3_") && crit.valueType == CriterionValueType.DURATION ->
+            ValueFormatters.formatMinutesAsDuration((feat.meanW * 60.0).roundToInt())
+          else -> formatAverageDisplay(crit, feat)
+        }
       val marginalImpactText =
         if (feat.role == FeatureRole.ACTIONABLE_MULTIDAY) {
           String.format(
@@ -909,6 +1064,7 @@ object TabularAnalyticsEngine {
         dayRescueSimulation = dayRescueSimulation,
         experimentSuggestions = expSuggestions,
         experimentEvaluations = experimentEvals,
+        habitEvolutionReport = habitEvolutionReport,
       )
 
     return report.copy(
@@ -1073,6 +1229,163 @@ object TabularAnalyticsEngine {
   }
 
   internal fun fitBestRidgeGcv(
+    zMatrix: Array<DoubleArray>,
+    yStd: DoubleArray,
+    weights: DoubleArray,
+    penaltyMultipliers: DoubleArray,
+    useHuberIrls: Boolean = true,
+  ): RidgeSolution {
+    var solution = fitRidgeGridGcvOnce(zMatrix, yStd, weights, penaltyMultipliers)
+    val n = zMatrix.size
+    if (!useHuberIrls || n < 10) return solution
+
+    val baseWeightSum = weights.sum().coerceAtLeast(1e-9)
+    val p = zMatrix[0].size
+    val adjResiduals = DoubleArray(n)
+    val absDev = DoubleArray(n)
+    var currentWeights = weights
+
+    // 3 iterations of Huber-IRLS reweighting: w_i^{(t+1)} = w_i * min(1, delta / |r_i^*|)
+    // with delta = 2.0 * sigma_MAD and Mallows/Schweppe leverage protection so high-leverage
+    // atypical days (e.g. 11h flu sleep with satisfaction 1/5) cannot mask their own residual.
+    repeat(3) {
+      val sumCw = currentWeights.sum().coerceAtLeast(1e-9)
+      var yBar = 0.0
+      val zBar = DoubleArray(p)
+      for (i in 0 until n) {
+        val wi = currentWeights[i]
+        yBar += wi * yStd[i]
+        val row = zMatrix[i]
+        for (j in 0 until p) zBar[j] += wi * row[j]
+      }
+      yBar /= sumCw
+      for (j in 0 until p) zBar[j] /= sumCw
+
+      // Approximate hat diagonal h_ii from current regularized system for leverage-adjusted residuals
+      val hatDiag = computeHatDiagonal(zMatrix, zBar, currentWeights, penaltyMultipliers, solution.lambda)
+      val dfEff = solution.df.coerceAtLeast(1.0)
+
+      var maxAbsRes = 0.0
+      for (i in 0 until n) {
+        var pred = yBar
+        val row = zMatrix[i]
+        for (j in 0 until p) pred += (row[j] - zBar[j]) * solution.beta[j]
+        val rawRes = yStd[i] - pred
+        val oneMinusH = (1.0 - hatDiag[i]).coerceAtLeast(0.35)
+        val adjRes = rawRes / oneMinusH
+        adjResiduals[i] = adjRes
+        val ar = abs(adjRes)
+        if (ar > maxAbsRes) maxAbsRes = ar
+      }
+      if (maxAbsRes < 1e-4) return solution
+
+      val medR = medianOf(adjResiduals)
+      for (i in 0 until n) absDev[i] = abs(adjResiduals[i] - medR)
+      val mad = medianOf(absDev)
+      val sigmaMad = 1.4826 * mad
+      val robustScale =
+        if (sigmaMad >= 0.05) sigmaMad else sqrt(solution.mseW).coerceAtLeast(0.15)
+      val delta = 2.0 * robustScale
+
+      val huberWeights = DoubleArray(n)
+      var downweightedAny = false
+      var sumHw = 0.0
+      for (i in 0 until n) {
+        val ar = abs(adjResiduals[i])
+        val huberFactor = if (ar > delta) delta / ar else 1.0
+        val levScale = sqrt((hatDiag[i] * n / dfEff).coerceAtLeast(0.0))
+        val levFactor =
+          if (levScale > 2.2) {
+            val ratio = 2.2 / levScale
+            ratio * ratio
+          } else {
+            1.0
+          }
+        val combined = huberFactor * levFactor
+        if (combined < 0.999) downweightedAny = true
+        val hw = weights[i] * combined
+        huberWeights[i] = hw
+        sumHw += hw
+      }
+      if (!downweightedAny || sumHw <= 1e-9) return solution
+
+      val rescale = baseWeightSum / sumHw
+      for (i in 0 until n) huberWeights[i] *= rescale
+
+      // Re-center Z and y using updated IRLS weights (exact unpenalized intercept)
+      val nextSumW = huberWeights.sum().coerceAtLeast(1e-9)
+      var nextYBar = 0.0
+      val nextZBar = DoubleArray(p)
+      for (i in 0 until n) {
+        val wi = huberWeights[i]
+        nextYBar += wi * yStd[i]
+        val row = zMatrix[i]
+        for (j in 0 until p) nextZBar[j] += wi * row[j]
+      }
+      nextYBar /= nextSumW
+      for (j in 0 until p) nextZBar[j] /= nextSumW
+
+      val centeredZ = Array(n) { i -> DoubleArray(p) { j -> zMatrix[i][j] - nextZBar[j] } }
+      val centeredY = DoubleArray(n) { i -> yStd[i] - nextYBar }
+
+      currentWeights = huberWeights
+      solution = fitRidgeGridGcvOnce(centeredZ, centeredY, huberWeights, penaltyMultipliers)
+    }
+
+    return solution
+  }
+
+  private fun computeHatDiagonal(
+    zMatrix: Array<DoubleArray>,
+    zBar: DoubleArray,
+    weights: DoubleArray,
+    penaltyMultipliers: DoubleArray,
+    lambda: Double,
+  ): DoubleArray {
+    val n = zMatrix.size
+    val p = zMatrix[0].size
+    val a = Array(p) { DoubleArray(p) }
+    for (i in 0 until n) {
+      val wi = weights[i]
+      val row = zMatrix[i]
+      for (j in 0 until p) {
+        val dj = row[j] - zBar[j]
+        val wdj = wi * dj
+        for (k in j until p) {
+          a[j][k] += wdj * (row[k] - zBar[k])
+        }
+      }
+    }
+    for (j in 0 until p) {
+      for (k in 0 until j) a[j][k] = a[k][j]
+      a[j][j] += lambda * penaltyMultipliers[j] + 1e-6
+    }
+    val inv = invertSymmetricMatrix(a) ?: return DoubleArray(n)
+    val hat = DoubleArray(n)
+    val dRow = DoubleArray(p)
+    for (i in 0 until n) {
+      val row = zMatrix[i]
+      for (j in 0 until p) dRow[j] = row[j] - zBar[j]
+      var quad = 0.0
+      for (j in 0 until p) {
+        var dot = 0.0
+        for (k in 0 until p) dot += inv[j][k] * dRow[k]
+        quad += dRow[j] * dot
+      }
+      hat[i] = (weights[i] * quad).coerceIn(0.0, 0.95)
+    }
+    return hat
+  }
+
+  private fun medianOf(values: DoubleArray): Double {
+    if (values.isEmpty()) return 0.0
+    val sorted = values.copyOf()
+    sorted.sort()
+    val mid = sorted.size / 2
+    return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) / 2.0
+  }
+
+  private fun fitRidgeGridGcvOnce(
     zMatrix: Array<DoubleArray>,
     yStd: DoubleArray,
     weights: DoubleArray,

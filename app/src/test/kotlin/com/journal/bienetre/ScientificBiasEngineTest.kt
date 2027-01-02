@@ -10,6 +10,8 @@ import com.journal.bienetre.model.Criterion
 import com.journal.bienetre.model.DailyEntry
 import com.journal.bienetre.model.DefaultCriteriaCatalog
 import com.journal.bienetre.model.EntryMetadata
+import com.journal.bienetre.model.EntryMetadataLogic
+import com.journal.bienetre.model.EntryMode
 import com.journal.bienetre.model.TrackingMode
 import com.journal.bienetre.model.ValueFormatters
 import java.time.LocalDate
@@ -209,5 +211,117 @@ class ScientificBiasEngineTest {
     val reparsed = CsvExporter.parseCsv(metaCsv, criteria)
     assertEquals(entries.size, reparsed.size)
     assertTrue(reparsed.any { it.metadata.retrospectiveDelayHours >= 10.0 })
+  }
+
+  @Test
+  fun lot1_editingExistingEntry_preservesInitialParadataAndIncrementsEditCount() {
+    val entryDate = LocalDate.of(2026, 12, 20)
+    val initialZoned = ZonedDateTime.of(2026, 12, 20, 21, 30, 0, 0, ZoneOffset.UTC)
+    val nextMorningEdit = ZonedDateTime.of(2026, 12, 21, 9, 15, 0, 0, ZoneOffset.UTC)
+
+    val initialMeta =
+      EntryMetadataLogic.buildMetadataForSave(
+        selectedDate = entryDate,
+        nowZoned = initialZoned,
+        existingEntry = null,
+        sessionActiveDurationMs = 24_000L,
+        sessionInteractionCount = 8,
+        normalizedValuesCount = 6,
+        isEffectiveOrderRandomized = true,
+        sessionPassiveSensorCount = 1,
+        resolvedMode = EntryMode.EXPRESS,
+        isAtypical = false,
+      )
+    val existing =
+      DailyEntry(
+        date = entryDate.toString(),
+        values = mapOf("satisfaction" to "4"),
+        metadata = initialMeta,
+      )
+
+    val editedMeta =
+      EntryMetadataLogic.buildMetadataForSave(
+        selectedDate = entryDate,
+        nowZoned = nextMorningEdit,
+        existingEntry = existing,
+        sessionActiveDurationMs = 500L, // quick morning note edit
+        sessionInteractionCount = 1,
+        normalizedValuesCount = 6,
+        isEffectiveOrderRandomized = false,
+        sessionPassiveSensorCount = 0,
+        resolvedMode = EntryMode.FULL,
+        isAtypical = true,
+      )
+
+    assertEquals(initialMeta.submittedAtEpochMs, editedMeta.submittedAtEpochMs)
+    assertEquals(21 * 60 + 30, editedMeta.submitMinutesOfDay)
+    assertEquals(24_000L, editedMeta.activeDurationMs)
+    assertEquals(8, editedMeta.interactionCount)
+    assertEquals(EntryMode.EXPRESS, editedMeta.entryMode)
+    assertEquals(0.0, editedMeta.retrospectiveDelayHours, 1e-6)
+    assertTrue(editedMeta.orderCounterbalanced)
+    assertEquals(1, editedMeta.editCount)
+    assertEquals(1, editedMeta.passiveSensorCount)
+    assertTrue(editedMeta.isAtypical)
+  }
+
+  @Test
+  fun lot1_explicitUnknownMarker_isExcludedFromMnarMissingnessAndRoundTripsCsvAsNA() {
+    val criteria =
+      listOf(
+        DefaultCriteriaCatalog.all.first { it.id == "satisfaction" }.copy(trackingMode = TrackingMode.REQUIRED),
+        DefaultCriteriaCatalog.all.first { it.id == "satisfaction_travail" }.copy(trackingMode = TrackingMode.OPTIONAL),
+      )
+
+    val start = LocalDate.of(2026, 11, 1)
+    // On weekends (score 5/5) the user marks satisfaction_travail as "?" (explicit N/A: no work!).
+    // On weekdays (score 2/5) the user rates satisfaction_travail = 3.
+    // Because "?" is MCAR (not MNAR), Detector 6 informative_missingness must NOT fire!
+    val entriesWithExplicitNA =
+      (0 until 14).map { d ->
+        val isSundayOrSat = d % 7 >= 5
+        DailyEntry(
+          date = start.plusDays(d.toLong()).toString(),
+          values =
+            mapOf(
+              "satisfaction" to if (isSundayOrSat) "5" else "2",
+              "satisfaction_travail" to if (isSundayOrSat) ValueFormatters.UNKNOWN_VALUE_MARKER else "3",
+            ),
+          metadata = EntryMetadata(isAtypical = d == 0),
+        )
+      }
+
+    val auditExplicit = ScientificBiasEngine.auditPreliminary(criteria, entriesWithExplicitNA, criteria[0])
+    assertFalse(
+      "Explicit '?' N/A must NOT trigger informative_missingness",
+      "satisfaction_travail" in auditExplicit.informativeMissingCriteriaIds,
+    )
+
+    // Contrast: leaving it blank (omission) on the exact same days DOES trigger informative_missingness
+    val entriesWithOmission =
+      entriesWithExplicitNA.map { e ->
+        if (e.values["satisfaction_travail"] == ValueFormatters.UNKNOWN_VALUE_MARKER) {
+          e.copy(values = e.values - "satisfaction_travail")
+        } else e
+      }
+    val auditOmission = ScientificBiasEngine.auditPreliminary(criteria, entriesWithOmission, criteria[0])
+    assertTrue(
+      "Blank MNAR omissions must still trigger informative_missingness",
+      "satisfaction_travail" in auditOmission.informativeMissingCriteriaIds,
+    )
+
+    // CSV export: plain CSV turns "?" into empty cell; paradata CSV turns "?" into "NA" & exports meta_journee_atypique
+    val plainCsv = CsvExporter.generateCsv(criteria, entriesWithExplicitNA, ',', includeMetadata = false)
+    assertFalse("Plain CSV must not leak raw '?'", plainCsv.contains(",?,"))
+
+    val metaCsv = CsvExporter.generateCsv(criteria, entriesWithExplicitNA, ',', includeMetadata = true)
+    assertTrue(metaCsv.lines().first().contains("meta_journee_atypique"))
+    assertTrue("Paradata CSV should export '?' as NA", metaCsv.contains(",NA,"))
+
+    val reparsed = CsvExporter.parseCsv(metaCsv, criteria)
+    assertEquals(entriesWithExplicitNA.size, reparsed.size)
+    assertEquals(ValueFormatters.UNKNOWN_VALUE_MARKER, reparsed[5].values["satisfaction_travail"])
+    assertTrue(reparsed[0].metadata.isAtypical)
+    assertFalse(reparsed[1].metadata.isAtypical)
   }
 }

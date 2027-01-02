@@ -587,6 +587,13 @@ internal object AsymmetricAndNonLinearEngine {
     return insights.sortedByDescending { it.gcvGainPercent }.take(4)
   }
 
+  internal data class SmallRidgeFit(
+    val gcv: Double,
+    val beta: DoubleArray,
+    val standardErrors: DoubleArray,
+    val df: Double,
+  )
+
   private fun fitSmallGcv(
     z: Array<DoubleArray>,
     y: DoubleArray,
@@ -600,29 +607,49 @@ internal object AsymmetricAndNonLinearEngine {
     w: DoubleArray,
     penalties: DoubleArray,
   ): Pair<Double, DoubleArray> {
+    val fit = fitSmallRidgeWithSe(z, y, w, penalties)
+    return fit.gcv to fit.beta
+  }
+
+  private fun fitSmallRidgeWithSe(
+    z: Array<DoubleArray>,
+    y: DoubleArray,
+    w: DoubleArray,
+    penalties: DoubleArray,
+  ): SmallRidgeFit {
     val n = z.size
     val p = z[0].size
-    val a = Array(p) { DoubleArray(p) }
+    val ztwz = Array(p) { DoubleArray(p) }
     val rhs = DoubleArray(p)
     for (i in 0 until n) {
       val wi = w[i]
       for (j in 0 until p) {
         rhs[j] += wi * z[i][j] * y[i]
-        for (k in j until p) a[j][k] += wi * z[i][j] * z[i][k]
+        for (k in j until p) ztwz[j][k] += wi * z[i][j] * z[i][k]
+      }
+    }
+    val a = Array(p) { j ->
+      DoubleArray(p) { k ->
+        val base = if (k >= j) ztwz[j][k] else ztwz[k][j]
+        if (j == k) base + penalties[j] else base
       }
     }
     for (j in 0 until p) {
-      for (k in 0 until j) a[j][k] = a[k][j]
-      a[j][j] += penalties[j]
+      for (k in 0 until j) ztwz[j][k] = ztwz[k][j]
     }
-    val beta = TabularAnalyticsEngine.solveLinearSystem(a, rhs) ?: return Double.MAX_VALUE to DoubleArray(p)
-    val inv = TabularAnalyticsEngine.invertSymmetricMatrix(a) ?: return Double.MAX_VALUE to beta
+    val inv =
+      TabularAnalyticsEngine.invertSymmetricMatrix(a)
+        ?: return SmallRidgeFit(Double.MAX_VALUE, DoubleArray(p), DoubleArray(p) { 1.0 }, 0.0)
+    val beta = DoubleArray(p)
+    for (j in 0 until p) {
+      var sum = 0.0
+      for (k in 0 until p) sum += inv[j][k] * rhs[k]
+      beta[j] = sum
+    }
     var df = 0.0
     for (j in 0 until p) {
-      val unpen = a[j][j] - penalties[j]
-      df += inv[j][j] * unpen
       for (k in 0 until p) {
-        if (k != j) df += inv[j][k] * a[k][j]
+        df += inv[j][k] * ztwz[k][j]
       }
     }
     val sumW = w.sum().coerceAtLeast(1e-6)
@@ -634,7 +661,126 @@ internal object AsymmetricAndNonLinearEngine {
       sse += w[i] * e * e
     }
     val denom = (1.0 - min(0.85, df / n)).coerceAtLeast(0.15)
-    return (sse / sumW) / (denom * denom) to beta
+    val gcv = (sse / sumW) / (denom * denom)
+
+    // Sandwich variance: sigma^2 * diag(inv * Z^T W Z * inv)
+    val sigma2 = sse / (sumW - df).coerceAtLeast(1.0)
+    val se = DoubleArray(p)
+    for (j in 0 until p) {
+      var varBeta = 0.0
+      for (k in 0 until p) {
+        var rowDot = 0.0
+        for (l in 0 until p) rowDot += inv[j][l] * ztwz[l][k]
+        varBeta += rowDot * inv[k][j]
+      }
+      se[j] = sqrt((sigma2 * varBeta).coerceAtLeast(1e-9))
+    }
+    return SmallRidgeFit(gcv = gcv, beta = beta, standardErrors = se, df = df)
+  }
+
+  /**
+   * Benjamini-Hochberg step-up procedure controlling False Discovery Rate at level [fdrQ].
+   * Returns the 0-based indices of hypotheses that pass the FDR threshold across all
+   * `pValues.size` tested hypotheses in the family.
+   */
+  internal fun benjaminiHochbergPassingIndices(
+    pValues: List<Double>,
+    fdrQ: Double = 0.15,
+  ): Set<Int> {
+    val m = pValues.size
+    if (m == 0) return emptySet()
+    val sorted = pValues.withIndex().sortedBy { it.value }
+    var maxPassRank = -1
+    for (rankIdx in sorted.indices) {
+      val rank = rankIdx + 1
+      val threshold = (rank.toDouble() / m.toDouble()) * fdrQ
+      if (sorted[rankIdx].value <= threshold) {
+        maxPassRank = rankIdx
+      }
+    }
+    if (maxPassRank < 0) return emptySet()
+    val passing = HashSet<Int>(maxPassRank + 1)
+    for (i in 0..maxPassRank) {
+      passing.add(sorted[i].index)
+    }
+    return passing
+  }
+
+  /** Two-sided p-value for a Student-t statistic |t| with [df] degrees of freedom. */
+  internal fun twoSidedStudentTPValue(tAbs: Double, df: Double): Double {
+    if (!tAbs.isFinite() || tAbs <= 0.0) return 1.0
+    val nu = df.coerceAtLeast(1.0)
+    val x = nu / (nu + tAbs * tAbs)
+    return regularizedIncompleteBeta(x, nu / 2.0, 0.5).coerceIn(0.0, 1.0)
+  }
+
+  private fun regularizedIncompleteBeta(x: Double, a: Double, b: Double): Double {
+    if (x <= 0.0) return 0.0
+    if (x >= 1.0) return 1.0
+    val bt =
+      exp(
+        logGamma(a + b) - logGamma(a) - logGamma(b) +
+          a * kotlin.math.ln(x) + b * kotlin.math.ln(1.0 - x)
+      )
+    return if (x < (a + 1.0) / (a + b + 2.0)) {
+      bt * betaContinuedFraction(x, a, b) / a
+    } else {
+      1.0 - bt * betaContinuedFraction(1.0 - x, b, a) / b
+    }
+  }
+
+  private fun betaContinuedFraction(x: Double, a: Double, b: Double): Double {
+    val fpMin = 1e-30
+    val eps = 3e-7
+    val qab = a + b
+    val qap = a + 1.0
+    val qam = a - 1.0
+    var c = 1.0
+    var d = 1.0 - qab * x / qap
+    if (abs(d) < fpMin) d = fpMin
+    d = 1.0 / d
+    var h = d
+    for (m in 1..200) {
+      val m2 = 2 * m
+      var aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+      d = 1.0 + aa * d
+      if (abs(d) < fpMin) d = fpMin
+      c = 1.0 + aa / c
+      if (abs(c) < fpMin) c = fpMin
+      d = 1.0 / d
+      h *= d * c
+      aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+      d = 1.0 + aa * d
+      if (abs(d) < fpMin) d = fpMin
+      c = 1.0 + aa / c
+      if (abs(c) < fpMin) c = fpMin
+      d = 1.0 / d
+      val del = d * c
+      h *= del
+      if (abs(del - 1.0) < eps) break
+    }
+    return h
+  }
+
+  private fun logGamma(z: Double): Double {
+    val coeffs =
+      doubleArrayOf(
+        76.18009172947146,
+        -86.50532032941677,
+        24.01409824083091,
+        -1.231739572450155,
+        0.1208650973866179e-2,
+        -0.5395239384953e-5,
+      )
+    var y = z
+    var tmp = z + 5.5
+    tmp -= (z + 0.5) * kotlin.math.ln(tmp)
+    var ser = 1.000000000190015
+    for (c in coeffs) {
+      y += 1.0
+      ser += c / y
+    }
+    return -tmp + kotlin.math.ln(2.5066282746310005 * ser / z)
   }
 
   // --- Pilier 3b : Synergies & Règles conditionnelles z_A × z_B ---
@@ -668,7 +814,8 @@ internal object AsymmetricAndNonLinearEngine {
         .mapNotNull { inf -> features.firstOrNull { it.key == inf.featureKey } }
 
     if (candidates.size < 2) return emptyList()
-    val found = mutableListOf<SynergyInteraction>()
+    val allTestedPValues = mutableListOf<Double>()
+    val found = mutableListOf<Pair<Int, SynergyInteraction>>()
 
     for (i in candidates.indices) {
       for (j in (i + 1) until candidates.size) {
@@ -728,11 +875,17 @@ internal object AsymmetricAndNonLinearEngine {
             val zB = (fB.rawValues[idx] - fB.meanW) / fB.stdW
             doubleArrayOf(1.0, zA, zB, prodStdArr[pos])
           }
-        val (_, betaReg) = fitSmallGcvWithBeta(regZ, resSub, subW, doubleArrayOf(1e-6, 2.0, 2.0, 5.0))
-        val interactionBeta = betaReg[3]
+        val fit = fitSmallRidgeWithSe(regZ, resSub, subW, doubleArrayOf(1e-6, 2.0, 2.0, 5.0))
+        val interactionBeta = fit.beta[3]
+        val tStat = abs(interactionBeta) / fit.standardErrors[3].coerceAtLeast(1e-9)
+        val dfResid = (sharedIdx.size - fit.df).coerceAtLeast(2.0)
+        val pVal = twoSidedStudentTPValue(tStat, dfResid)
+        val testIndex = allTestedPValues.size
+        allTestedPValues.add(pVal)
+
         if (abs(interactionBeta) < 0.11) continue
 
-        // Temporal split sign consistency (2 halves)
+        // Strict temporal split sign consistency: both halves must agree in sign (stability == 1.0)
         val mid = sharedIdx.size / 2
         val bHalf1 =
           fitSmallGcvWithBeta(
@@ -751,7 +904,7 @@ internal object AsymmetricAndNonLinearEngine {
         val sameHalf1 = (bHalf1 * interactionBeta) > 0.0
         val sameHalf2 = (bHalf2 * interactionBeta) > 0.0
         val stability = (if (sameHalf1) 0.5 else 0.0) + (if (sameHalf2) 0.5 else 0.0)
-        if (stability < 0.5) continue
+        if (stability < 1.0) continue
 
         val cutADisp = ValueFormatters.formatNumericPrediction(critA, cutA)
         val cutBDisp = ValueFormatters.formatNumericPrediction(critB, cutB)
@@ -791,28 +944,35 @@ internal object AsymmetricAndNonLinearEngine {
           }
 
         found.add(
-          SynergyInteraction(
-            criterionA = critA,
-            criterionB = critB,
-            type = synergyType,
-            interactionBeta = interactionBeta,
-            stabilityScore = stability,
-            bestComboLabel = bestCell.first,
-            bestComboMeanDisplay = bestDisp,
-            riskyComboLabel = worstCell.first,
-            riskyComboMeanDisplay = worstDisp,
-            summaryFr = summaryFr,
-          )
+          testIndex to
+            SynergyInteraction(
+              criterionA = critA,
+              criterionB = critB,
+              type = synergyType,
+              interactionBeta = interactionBeta,
+              stabilityScore = stability,
+              bestComboLabel = bestCell.first,
+              bestComboMeanDisplay = bestDisp,
+              riskyComboLabel = worstCell.first,
+              riskyComboMeanDisplay = worstDisp,
+              summaryFr = summaryFr,
+            )
         )
       }
     }
 
-    return found.sortedByDescending { abs(it.interactionBeta) }.take(3)
+    val fdrPassing = benjaminiHochbergPassingIndices(allTestedPValues, fdrQ = 0.15)
+    return found
+      .filter { (testIdx, _) -> testIdx in fdrPassing }
+      .map { it.second }
+      .sortedByDescending { abs(it.interactionBeta) }
+      .take(3)
   }
 
-  // --- Pilier 4 : Dynamiques multi-jours (Dette 3j, Irrégularité circadienne & Coûts cachés) ---
+  // --- Pilier 4 : Dynamiques multi-jours (Dette 3j, Irrégularité circadienne, Agrégats 3j/7j, J-2, Δ7j & Coûts cachés) ---
   data class MultiDayPreparation(
     val derivedFeatures: List<TabularAnalyticsEngine.FeatureColumn>,
+    val screenedGeneralizedFeatures: List<TabularAnalyticsEngine.FeatureColumn> = emptyList(),
     val debtDefinitions: Map<String, Triple<Criterion, String, Int>>, // key -> (crit, title, windowDays)
     val circadianDefinitions: Map<String, Pair<Criterion, Double>>, // key -> (crit, weekendShiftHours)
   )
@@ -823,19 +983,22 @@ internal object AsymmetricAndNonLinearEngine {
     unwrappedAllValues: Map<String, Map<LocalDate, Double>>,
     weights: DoubleArray,
     excludedBackfillDates: Set<String>,
+    detrendedY: DoubleArray? = null,
   ): MultiDayPreparation {
     val n = parsedRows.size
     if (n < 14) {
-      return MultiDayPreparation(emptyList(), emptyMap(), emptyMap())
+      return MultiDayPreparation(emptyList(), emptyList(), emptyMap(), emptyMap())
     }
 
     val derived = mutableListOf<TabularAnalyticsEngine.FeatureColumn>()
     val debtDefs = mutableMapOf<String, Triple<Criterion, String, Int>>()
     val circDefs = mutableMapOf<String, Pair<Criterion, Double>>()
+    val specializedDebtIds = mutableSetOf<String>()
 
     // 4a. 3-day rolling cumulative debts on key levers
     val sleepDurCrit = candidateCriteria.firstOrNull { it.id == "duree_sommeil" }
     if (sleepDurCrit != null) {
+      specializedDebtIds.add(sleepDurCrit.id)
       val map = unwrappedAllValues[sleepDurCrit.id].orEmpty()
       val obsAll = map.values.sorted()
       val threshold = if (obsAll.isNotEmpty()) max(7.0, min(7.75, TabularAnalyticsEngine.percentile(obsAll, 0.50))) else 7.25
@@ -856,6 +1019,7 @@ internal object AsymmetricAndNonLinearEngine {
 
     val sportDurCrit = candidateCriteria.firstOrNull { it.id == "duree_sport" || it.id == "sport" }
     if (sportDurCrit != null) {
+      specializedDebtIds.add(sportDurCrit.id)
       val map = unwrappedAllValues[sportDurCrit.id].orEmpty()
       val inactiveCutoff = if (sportDurCrit.valueType == CriterionValueType.DURATION) 0.25 else 2.1
       buildRollingDebtColumn(
@@ -875,6 +1039,7 @@ internal object AsymmetricAndNonLinearEngine {
 
     val relationsCrit = candidateCriteria.firstOrNull { it.id == "relations" }
     if (relationsCrit != null) {
+      specializedDebtIds.add(relationsCrit.id)
       val map = unwrappedAllValues[relationsCrit.id].orEmpty()
       buildRollingDebtColumn(
         key = "debt3_isolement",
@@ -934,7 +1099,240 @@ internal object AsymmetricAndNonLinearEngine {
       }
     }
 
-    return MultiDayPreparation(derived, debtDefs, circDefs)
+    // 4c. Lot 3 #7: Generalized rolling 3d/7d aggregates + lag2_ (J-2) + delta7_ (deviation vs 7d baseline)
+    // across ALL tracked quantitative levers (including custom criteria), screened via BH-FDR (q <= 0.15)
+    // with strengthened Ridge penalty 1.8 to prevent overfitting.
+    val generalizedCandidates = mutableListOf<TabularAnalyticsEngine.FeatureColumn>()
+    val pendingDebtDefs = mutableMapOf<String, Triple<Criterion, String, Int>>()
+
+    for (crit in candidateCriteria) {
+      if (!crit.valueType.isQuantitative) continue
+      val map = unwrappedAllValues[crit.id].orEmpty()
+      if (map.size < 10) continue
+
+      // Generalized rolling 3d / 7d aggregate for levers not already covered by specialized debt3_*
+      if (crit.id !in specializedDebtIds) {
+        when (crit.valueType) {
+          CriterionValueType.BOOLEAN -> {
+            val raw = DoubleArray(n) { Double.NaN }
+            val mask = BooleanArray(n)
+            var count = 0
+            for (i in 0 until n) {
+              val d = parsedRows[i].date
+              if (d.toString() in excludedBackfillDates) continue
+              val prevVals = (1..7).mapNotNull { lag -> map[d.minusDays(lag.toLong())] }
+              if (prevVals.size >= 4) {
+                raw[i] = prevVals.count { it >= 0.5 }.toDouble() / prevVals.size
+                mask[i] = true
+                count++
+              }
+            }
+            if (count >= 10) {
+              TabularAnalyticsEngine.buildStandardizedColumn(
+                key = "freq7_${crit.id}",
+                criterion = crit,
+                displayLabel = "${crit.label} (fréq. 7 j)",
+                role = TabularAnalyticsEngine.FeatureRole.ACTIONABLE_MULTIDAY,
+                categoryValue = null,
+                rawValues = raw,
+                mask = mask,
+                weights = weights,
+                penaltyMultiplier = 1.8,
+              )?.let { col ->
+                generalizedCandidates.add(col)
+                pendingDebtDefs[col.key] = Triple(crit, "${crit.label} (fréquence 7 j)", 7)
+              }
+            }
+          }
+          CriterionValueType.DURATION, CriterionValueType.NUMBER -> {
+            val raw = DoubleArray(n) { Double.NaN }
+            val mask = BooleanArray(n)
+            var count = 0
+            for (i in 0 until n) {
+              val d = parsedRows[i].date
+              if (d.toString() in excludedBackfillDates) continue
+              val prevVals = (1..3).mapNotNull { lag -> map[d.minusDays(lag.toLong())] }
+              if (prevVals.size >= 2) {
+                raw[i] = prevVals.sum()
+                mask[i] = true
+                count++
+              }
+            }
+            if (count >= 10) {
+              TabularAnalyticsEngine.buildStandardizedColumn(
+                key = "cum3_${crit.id}",
+                criterion = crit,
+                displayLabel = "${crit.label} (cumul 3 j)",
+                role = TabularAnalyticsEngine.FeatureRole.ACTIONABLE_MULTIDAY,
+                categoryValue = null,
+                rawValues = raw,
+                mask = mask,
+                weights = weights,
+                penaltyMultiplier = 1.8,
+              )?.let { col ->
+                generalizedCandidates.add(col)
+                pendingDebtDefs[col.key] = Triple(crit, "${crit.label} (cumul 3 j)", 3)
+              }
+            }
+          }
+          CriterionValueType.SCALE_5 -> {
+            val obsSorted = map.values.sorted()
+            val med = TabularAnalyticsEngine.percentile(obsSorted, 0.50)
+            buildRollingDebtColumn(
+              key = "debt3_${crit.id}",
+              crit = crit,
+              title = "Déficit ${crit.label} (3 j)",
+              windowDays = 3,
+              parsedRows = parsedRows,
+              valueMap = map,
+              weights = weights,
+              excludedDates = excludedBackfillDates,
+              penaltyMultiplier = 1.8,
+            ) { v -> max(0.0, med - v) }?.let { (col, _) ->
+              generalizedCandidates.add(col)
+              pendingDebtDefs[col.key] = Triple(crit, "Déficit ${crit.label} (3 j)", 3)
+            }
+          }
+          CriterionValueType.TIME_OF_DAY, CriterionValueType.TEXT -> {}
+        }
+      }
+
+      // Lag J-2 (delayed rebound / fatigue effect)
+      run {
+        val raw = DoubleArray(n) { Double.NaN }
+        val mask = BooleanArray(n)
+        var count = 0
+        for (i in 0 until n) {
+          val d = parsedRows[i].date
+          if (d.toString() in excludedBackfillDates) continue
+          val v = map[d.minusDays(2)]
+          if (v != null) {
+            raw[i] = v
+            mask[i] = true
+            count++
+          }
+        }
+        if (count >= 10) {
+          TabularAnalyticsEngine.buildStandardizedColumn(
+            key = "lag2_${crit.id}",
+            criterion = crit,
+            displayLabel = "${crit.label} (J-2)",
+            role = TabularAnalyticsEngine.FeatureRole.ACTIONABLE_LAGGED,
+            categoryValue = null,
+            rawValues = raw,
+            mask = mask,
+            weights = weights,
+            penaltyMultiplier = 1.8,
+          )?.let { generalizedCandidates.add(it) }
+        }
+      }
+
+      // Delta vs personal 7-day baseline: Delta_J = X_J - mean(X_{J-1..J-7})
+      run {
+        val raw = DoubleArray(n) { Double.NaN }
+        val mask = BooleanArray(n)
+        var count = 0
+        for (i in 0 until n) {
+          val d = parsedRows[i].date
+          val todayV = map[d] ?: continue
+          val priorVals = (1..7).mapNotNull { lag -> map[d.minusDays(lag.toLong())] }
+          if (priorVals.size >= 3) {
+            raw[i] = todayV - priorVals.average()
+            mask[i] = true
+            count++
+          }
+        }
+        if (count >= 10) {
+          TabularAnalyticsEngine.buildStandardizedColumn(
+            key = "delta7_${crit.id}",
+            criterion = crit,
+            displayLabel = "${crit.label} (écart vs 7 j)",
+            role = TabularAnalyticsEngine.FeatureRole.ACTIONABLE_MULTIDAY,
+            categoryValue = null,
+            rawValues = raw,
+            mask = mask,
+            weights = weights,
+            penaltyMultiplier = 1.8,
+          )?.let { generalizedCandidates.add(it) }
+        }
+      }
+    }
+
+    val screened =
+      if (detrendedY != null && generalizedCandidates.isNotEmpty()) {
+        screenCandidatesWithFdr(
+          candidates = generalizedCandidates,
+          detrendedY = detrendedY,
+          weights = weights,
+          fdrQ = 0.15,
+          minAbsR = 0.18,
+          maxSelected = 4,
+        )
+      } else {
+        emptyList()
+      }
+
+    for (col in screened) {
+      pendingDebtDefs[col.key]?.let { debtDefs[col.key] = it }
+    }
+
+    return MultiDayPreparation(
+      derivedFeatures = derived,
+      screenedGeneralizedFeatures = screened,
+      debtDefinitions = debtDefs,
+      circadianDefinitions = circDefs,
+    )
+  }
+
+  private fun screenCandidatesWithFdr(
+    candidates: List<TabularAnalyticsEngine.FeatureColumn>,
+    detrendedY: DoubleArray,
+    weights: DoubleArray,
+    fdrQ: Double,
+    minAbsR: Double,
+    maxSelected: Int,
+  ): List<TabularAnalyticsEngine.FeatureColumn> {
+    if (candidates.isEmpty()) return emptyList()
+    val pValues = ArrayList<Double>(candidates.size)
+    val absCorrs = DoubleArray(candidates.size)
+
+    for (idx in candidates.indices) {
+      val col = candidates[idx]
+      val obsIndices = (0 until detrendedY.size).filter { col.observedMask[it] }
+      val m = obsIndices.size
+      if (m < 10) {
+        pValues.add(1.0)
+        absCorrs[idx] = 0.0
+        continue
+      }
+      val subX = DoubleArray(m) { col.standardized[obsIndices[it]] }
+      val subY = DoubleArray(m) { detrendedY[obsIndices[it]] }
+      val subW = DoubleArray(m) { weights[obsIndices[it]] }
+      val r = TabularAnalyticsEngine.weightedCorrelation(subX, subY, subW).coerceIn(-0.999, 0.999)
+      val absR = abs(r)
+      absCorrs[idx] = absR
+      val df = (m - 2).toDouble().coerceAtLeast(1.0)
+      val tStat = absR * sqrt(df / (1.0 - absR * absR).coerceAtLeast(1e-6))
+      pValues.add(twoSidedStudentTPValue(tStat, df))
+    }
+
+    val passing = benjaminiHochbergPassingIndices(pValues, fdrQ = fdrQ)
+    val seenCritIds = mutableSetOf<String>()
+    val selected = mutableListOf<TabularAnalyticsEngine.FeatureColumn>()
+    val rankedPassing =
+      passing
+        .filter { absCorrs[it] >= minAbsR }
+        .sortedByDescending { absCorrs[it] }
+
+    for (idx in rankedPassing) {
+      val col = candidates[idx]
+      val critId = col.criterion?.id
+      // At most 1 screened generalized/lag2/delta7 feature per criterion to avoid collinearity
+      if (critId != null && !seenCritIds.add(critId)) continue
+      selected.add(col)
+      if (selected.size >= maxSelected) break
+    }
+    return selected
   }
 
   private fun buildRollingDebtColumn(
@@ -946,6 +1344,7 @@ internal object AsymmetricAndNonLinearEngine {
     valueMap: Map<LocalDate, Double>,
     weights: DoubleArray,
     excludedDates: Set<String>,
+    penaltyMultiplier: Double = 1.5,
     deficitFn: (Double) -> Double,
   ): Pair<TabularAnalyticsEngine.FeatureColumn, DoubleArray>? {
     val n = parsedRows.size
@@ -973,7 +1372,7 @@ internal object AsymmetricAndNonLinearEngine {
         rawValues = raw,
         mask = mask,
         weights = weights,
-        penaltyMultiplier = 1.5,
+        penaltyMultiplier = penaltyMultiplier,
       ) ?: return null
     return col to raw
   }
@@ -1004,14 +1403,30 @@ internal object AsymmetricAndNonLinearEngine {
             crit.valueType == CriterionValueType.DURATION && col.key == "debt3_sommeil" ->
               ValueFormatters.formatMinutesAsDuration((lastVal * 60.0).roundToInt())
             col.key == "debt3_inactivite" -> "${lastVal.roundToInt()} j / $win"
+            col.key.startsWith("freq7_") -> "${(lastVal * 100.0).roundToInt()} % ($win j)"
+            col.key.startsWith("cum3_") && crit.valueType == CriterionValueType.DURATION ->
+              ValueFormatters.formatMinutesAsDuration((lastVal * 60.0).roundToInt())
+            col.key.startsWith("cum3_") ->
+              ValueFormatters.formatNumericPrediction(crit, lastVal)
             else -> String.format(Locale.FRANCE, "%.1f pt", lastVal)
           }
-        val betaDir = if (betaVal * goalSign < -0.05) "pénalise nettement" else "affecte"
+        val betaDir =
+          when {
+            betaVal * goalSign < -0.05 -> "pénalise nettement"
+            betaVal * goalSign > 0.05 -> "soutient nettement"
+            else -> "affecte"
+          }
+        val kindLabel =
+          when {
+            col.key.startsWith("freq7_") -> "Cette fréquence glissante sur $win jours"
+            col.key.startsWith("cum3_") -> "Ce cumul glissant sur $win jours"
+            else -> "Cette dette cumulée sur $win jours"
+          }
         val summaryFr =
           String.format(
             Locale.FRANCE,
-            "Cette dette cumulée sur %d jours %s « %s » (β=%+.2f). Niveau actuel : %s.",
-            win,
+            "%s %s « %s » (β=%+.2f). Niveau actuel : %s.",
+            kindLabel,
             betaDir,
             targetCriterion.label,
             betaVal,
@@ -1111,7 +1526,8 @@ internal object AsymmetricAndNonLinearEngine {
       }
     if (otherDimensions.isEmpty()) return emptyList()
 
-    val warnings = mutableListOf<TradeOffWarning>()
+    val allTestedPValues = mutableListOf<Double>()
+    val candidateWarnings = mutableListOf<Pair<Int, TradeOffWarning>>()
     for (inf in positiveLevers) {
       val leverMap = unwrappedAllValues[inf.criterion.id] ?: continue
       for (other in otherDimensions) {
@@ -1122,10 +1538,11 @@ internal object AsymmetricAndNonLinearEngine {
         for (lag in listOf(0, 1)) {
           val pairs =
             parsedRows.mapNotNull { row ->
-              if (lag == 1 && row.date.plusDays(1).toString() in excludedBackfillDates) return@mapNotNull null
+              val yDate = row.date.plusDays(lag.toLong())
+              if (lag == 1 && yDate.toString() in excludedBackfillDates) return@mapNotNull null
               val x = leverMap[row.date] ?: return@mapNotNull null
-              val y = otherMap[row.date.plusDays(lag.toLong())] ?: return@mapNotNull null
-              Triple(row.date, x, y)
+              val y = otherMap[yDate] ?: return@mapNotNull null
+              Triple(yDate, x, y)
             }
           if (pairs.size < 12) continue
 
@@ -1137,15 +1554,54 @@ internal object AsymmetricAndNonLinearEngine {
           val (my, sy) = TabularAnalyticsEngine.weightedMeanAndStd(yArr, unitW)
           if (sx < 1e-6 || sy < 1e-6) continue
 
-          // Detrend both slightly via day index to avoid false positives from opposite drifts
+          // Control for linear drift zT, weekend seasonality (isWeekend), and AR(1) Y(J-1)
           val tArr = DoubleArray(nP) { it.toDouble() }
           val (mt, st) = TabularAnalyticsEngine.weightedMeanAndStd(tArr, unitW)
+          val weArr =
+            DoubleArray(nP) { i ->
+              val dow = pairs[i].first.dayOfWeek
+              if (dow == DayOfWeek.SATURDAY || dow == DayOfWeek.SUNDAY) 1.0 else 0.0
+            }
+          val weMean = weArr.average()
+          val weStd = sqrt(weArr.sumOf { (it - weMean).pow(2) } / nP)
+          val zWe =
+            if (weStd > 1e-6) DoubleArray(nP) { (weArr[it] - weMean) / weStd }
+            else DoubleArray(nP)
+
+          val prevObsIndices = mutableListOf<Int>()
+          val prevObsVals = mutableListOf<Double>()
+          for (i in 0 until nP) {
+            val yDate = pairs[i].first
+            if (yDate.toString() in excludedBackfillDates) continue
+            val prevVal = otherMap[yDate.minusDays(1)]
+            if (prevVal != null) {
+              prevObsIndices.add(i)
+              prevObsVals.add(prevVal)
+            }
+          }
+          val zPrevY = DoubleArray(nP)
+          if (prevObsVals.size >= 4) {
+            val prevMean = prevObsVals.average()
+            val prevStd = sqrt(prevObsVals.sumOf { (it - prevMean).pow(2) } / prevObsVals.size)
+            if (prevStd > 1e-6) {
+              val scale = sqrt(prevObsVals.size.toDouble() / nP)
+              for (k in prevObsIndices.indices) {
+                zPrevY[prevObsIndices[k]] = ((prevObsVals[k] - prevMean) / prevStd) * scale
+              }
+            }
+          }
+
           val zX = DoubleArray(nP) { (xArr[it] - mx) / sx }
           val zY = DoubleArray(nP) { (yArr[it] - my) / sy }
           val zT = DoubleArray(nP) { (tArr[it] - mt) / st }
-          val design = Array(nP) { i -> doubleArrayOf(1.0, zX[i], zT[i]) }
-          val (_, beta) = fitSmallGcvWithBeta(design, zY, unitW, doubleArrayOf(1e-6, 1.5, 1.5))
-          val effectOnOther = beta[1]
+          val design = Array(nP) { i -> doubleArrayOf(1.0, zX[i], zT[i], zWe[i], zPrevY[i]) }
+          val fit = fitSmallRidgeWithSe(design, zY, unitW, doubleArrayOf(1e-6, 1.5, 1.5, 1.5, 2.0))
+          val effectOnOther = fit.beta[1]
+          val tStat = abs(effectOnOther) / fit.standardErrors[1].coerceAtLeast(1e-9)
+          val dfResid = (nP - fit.df).coerceAtLeast(2.0)
+          val pVal = twoSidedStudentTPValue(tStat, dfResid)
+          val testIdx = allTestedPValues.size
+          allTestedPValues.add(pVal)
 
           if (effectOnOther <= -0.16) {
             val lagText = if (lag == 0) "le jour même" else "le lendemain (J+1)"
@@ -1160,23 +1616,27 @@ internal object AsymmetricAndNonLinearEngine {
                 lagText,
                 effectOnOther,
               )
-            warnings.add(
-              TradeOffWarning(
-                leverCriterion = inf.criterion,
-                benefitedTargetLabel = targetCriterion.label,
-                harmedDimension = other,
-                lagDays = lag,
-                positiveBeta = inf.standardizedBeta,
-                negativeEffectOnHarmed = effectOnOther,
-                summaryFr = summaryFr,
-              )
+            candidateWarnings.add(
+              testIdx to
+                TradeOffWarning(
+                  leverCriterion = inf.criterion,
+                  benefitedTargetLabel = targetCriterion.label,
+                  harmedDimension = other,
+                  lagDays = lag,
+                  positiveBeta = inf.standardizedBeta,
+                  negativeEffectOnHarmed = effectOnOther,
+                  summaryFr = summaryFr,
+                )
             )
           }
         }
       }
     }
 
-    return warnings
+    val fdrPassing = benjaminiHochbergPassingIndices(allTestedPValues, fdrQ = 0.15)
+    return candidateWarnings
+      .filter { (testIdx, _) -> testIdx in fdrPassing }
+      .map { it.second }
       .distinctBy { it.leverCriterion.id to it.harmedDimension.id }
       .sortedBy { it.negativeEffectOnHarmed }
       .take(4)

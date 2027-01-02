@@ -1,6 +1,7 @@
 package com.journal.bienetre.model
 
 import java.time.LocalDate
+import java.time.ZonedDateTime
 import kotlin.random.Random
 
 data class EntryDraft(
@@ -13,6 +14,7 @@ data class EntryDraft(
   val activeDurationMs: Long = 0L,
   val interactionCount: Int = 0,
   val updatedAt: Long = System.currentTimeMillis(),
+  val isAtypical: Boolean = false,
 )
 
 /**
@@ -44,6 +46,8 @@ object DraftJsonCodec {
     append(draft.activeDurationMs)
     append(",\"interactionCount\":")
     append(draft.interactionCount)
+    append(",\"isAtypical\":")
+    append(draft.isAtypical)
     append('}')
   }
 
@@ -67,6 +71,7 @@ object DraftJsonCodec {
       val orderCounterbalanced = root["orderCounterbalanced"] as? Boolean ?: false
       val activeDurationMs = (root["activeDurationMs"] as? Number)?.toLong() ?: 0L
       val interactionCount = (root["interactionCount"] as? Number)?.toInt() ?: 0
+      val isAtypical = root["isAtypical"] as? Boolean ?: false
 
       EntryDraft(
         date = date,
@@ -78,6 +83,7 @@ object DraftJsonCodec {
         activeDurationMs = activeDurationMs,
         interactionCount = interactionCount,
         updatedAt = updatedAt,
+        isAtypical = isAtypical,
       )
     }.getOrNull()
 
@@ -257,13 +263,17 @@ object DailyFormFlowLogic {
     draftValues: Map<String, String>,
     draftComment: String,
     isEditingExisting: Boolean,
+    draftIsAtypical: Boolean = false,
   ): Boolean {
     if (existingEntry == null) {
-      return draftValues.any { it.value.isNotBlank() } || draftComment.isNotBlank()
+      return draftValues.any { it.value.isNotBlank() } ||
+        draftComment.isNotBlank() ||
+        draftIsAtypical
     }
     if (!isEditingExisting) return false
     return draftValues != existingEntry.values ||
-      draftComment.trim() != existingEntry.comment.trim()
+      draftComment.trim() != existingEntry.comment.trim() ||
+      draftIsAtypical != existingEntry.metadata.isAtypical
   }
 
   fun computeOrderedCriteria(
@@ -271,6 +281,7 @@ object DailyFormFlowLogic {
     date: LocalDate,
     antiBiasEnabled: Boolean,
     frozenOrderIds: List<String>,
+    isExpressMode: Boolean = false,
   ): List<Criterion> {
     if (frozenOrderIds.isNotEmpty()) {
       val rank = HashMap<String, Int>(frozenOrderIds.size)
@@ -278,14 +289,61 @@ object DailyFormFlowLogic {
       val (frozen, added) = list.partition { it.id in rank }
       return frozen.sortedBy { rank.getValue(it.id) } + added
     }
-    if (!antiBiasEnabled || list.size <= 1) return list
-    val objective = list.filter { it.valueType != CriterionValueType.SCALE_5 }
+    if (list.size <= 1) return list
+
+    // Lot 2 #8: Factual / objective criteria always come first (Day Reconstruction anchoring),
+    // followed by subjective 1..5 scales.
+    val factual = list.filter { it.valueType != CriterionValueType.SCALE_5 }
     val subjective = list.filter { it.valueType == CriterionValueType.SCALE_5 }
-    val shuffledSubjective =
-      if (subjective.size <= 1) subjective
-      else subjective.shuffled(Random(date.toEpochDay()))
-    return objective + shuffledSubjective
+    if (subjective.size <= 1) return factual + subjective
+
+    if (isExpressMode) {
+      // Express mode presents one question at a time (no spatial muscle memory to protect):
+      // full deterministic daily shuffle of subjective scales is active by default.
+      val shuffledSubjective = subjective.shuffled(Random(date.toEpochDay()))
+      return factual + shuffledSubjective
+    }
+
+    val outcomes = subjective.filter { it.causalRole == CausalRole.OUTCOME }
+    val nonOutcomeSubjective = subjective.filter { it.causalRole != CausalRole.OUTCOME }
+
+    if (!antiBiasEnabled) {
+      // Default clean psychometric order: factual -> internal states/mediators -> global outcome
+      // (avoids Schwarz & Strack global-first halo while keeping 100% stable muscle memory).
+      return factual + nonOutcomeSubjective + outcomes
+    }
+
+    // Gentle block alternation in List mode (preserves within-block spatial memory):
+    // even days: Outcome -> Mediators; odd days: Mediators -> Outcome.
+    val isEvenDay = Math.floorMod(date.toEpochDay(), 2L) == 0L
+    val orderedSubjective =
+      if (outcomes.isNotEmpty() && nonOutcomeSubjective.isNotEmpty()) {
+        if (isEvenDay) outcomes + nonOutcomeSubjective else nonOutcomeSubjective + outcomes
+      } else {
+        val mediators = subjective.filter { it.causalRole == CausalRole.MEDIATOR }
+        val nonMediators = subjective.filter { it.causalRole != CausalRole.MEDIATOR }
+        if (mediators.isNotEmpty() && nonMediators.isNotEmpty()) {
+          if (isEvenDay) mediators + nonMediators else nonMediators + mediators
+        } else {
+          val mid = subjective.size / 2
+          if (isEvenDay) subjective else subjective.drop(mid) + subjective.take(mid)
+        }
+      }
+    return factual + orderedSubjective
   }
+
+  fun computeExpressOrderedCriteria(
+    list: List<Criterion>,
+    date: LocalDate,
+    frozenOrderIds: List<String> = emptyList(),
+  ): List<Criterion> =
+    computeOrderedCriteria(
+      list = list,
+      date = date,
+      antiBiasEnabled = true,
+      frozenOrderIds = frozenOrderIds,
+      isExpressMode = true,
+    )
 
   fun findNextEmptyCriterionId(
     requiredCriteria: List<Criterion>,
@@ -345,5 +403,70 @@ object DailyFormFlowLogic {
     } else {
       missingIds[currentIdx + 1]
     }
+  }
+}
+
+/**
+ * Pure paradata preservation helper: editing an already-submitted entry (e.g. adding a note the
+ * next morning) must never overwrite initial submit time, active completion duration, retrospective
+ * delay, or entry mode, which would trigger false diurnal_submit / speeding alerts.
+ */
+object EntryMetadataLogic {
+  fun buildMetadataForSave(
+    selectedDate: LocalDate,
+    nowZoned: ZonedDateTime,
+    existingEntry: DailyEntry?,
+    sessionActiveDurationMs: Long,
+    sessionInteractionCount: Int,
+    normalizedValuesCount: Int,
+    isEffectiveOrderRandomized: Boolean,
+    sessionPassiveSensorCount: Int,
+    resolvedMode: EntryMode,
+    isAtypical: Boolean,
+  ): EntryMetadata {
+    val nowMs = nowZoned.toInstant().toEpochMilli()
+    val prevMeta = existingEntry?.metadata
+    val isUpdatingExisting = existingEntry != null
+    val preservedMeta =
+      if (isUpdatingExisting && prevMeta != null && prevMeta.submittedAtEpochMs > 0L) prevMeta
+      else null
+
+    val delayHours =
+      preservedMeta?.retrospectiveDelayHours
+        ?: ValueFormatters.computeRetrospectiveDelayHours(selectedDate, nowZoned)
+
+    val preservedSubmitMinutes =
+      if (preservedMeta != null && preservedMeta.submitMinutesOfDay in 0..1439) {
+        preservedMeta.submitMinutesOfDay
+      } else {
+        nowZoned.hour * 60 + nowZoned.minute
+      }
+
+    val activeDuration =
+      if (preservedMeta != null) {
+        maxOf(preservedMeta.activeDurationMs, sessionActiveDurationMs.coerceAtLeast(500L))
+      } else {
+        sessionActiveDurationMs.coerceAtLeast(500L)
+      }
+
+    val interactions =
+      if (preservedMeta != null) {
+        maxOf(preservedMeta.interactionCount, sessionInteractionCount)
+      } else {
+        sessionInteractionCount.coerceAtLeast(normalizedValuesCount)
+      }
+
+    return EntryMetadata(
+      submittedAtEpochMs = preservedMeta?.submittedAtEpochMs ?: nowMs,
+      activeDurationMs = activeDuration,
+      interactionCount = interactions,
+      editCount = if (isUpdatingExisting) (prevMeta?.editCount ?: 0) + 1 else 0,
+      retrospectiveDelayHours = delayHours,
+      submitMinutesOfDay = preservedSubmitMinutes,
+      orderCounterbalanced = preservedMeta?.orderCounterbalanced ?: isEffectiveOrderRandomized,
+      passiveSensorCount = maxOf(sessionPassiveSensorCount, prevMeta?.passiveSensorCount ?: 0),
+      entryMode = preservedMeta?.entryMode ?: resolvedMode,
+      isAtypical = isAtypical,
+    )
   }
 }

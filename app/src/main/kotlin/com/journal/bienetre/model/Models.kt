@@ -152,6 +152,7 @@ data class EntryMetadata(
   val orderCounterbalanced: Boolean = false,
   val passiveSensorCount: Int = 0,
   val entryMode: EntryMode = EntryMode.FULL,
+  val isAtypical: Boolean = false,
 )
 
 enum class ExperimentStatus(val labelFr: String) {
@@ -197,6 +198,12 @@ data class DailyEntry(
   val comment: String = "",
   val updatedAt: Long = System.currentTimeMillis(),
   val metadata: EntryMetadata = EntryMetadata(),
+)
+
+data class LifeMilestone(
+  val date: String,
+  val title: String,
+  val createdAt: Long = System.currentTimeMillis(),
 )
 
 data class CorrelationResult(
@@ -659,6 +666,71 @@ object DefaultCriteriaCatalog {
         unit = "kcal",
         causalRole = CausalRole.LEVER,
         questionPrompt = "Combien de kilocalories avez-vous consommées aujourd'hui ?",
+      ),
+      // --- 10. Capteurs passifs fins (Lot 3 #7 — NONE par défaut, proposés si capteur actif) ---
+      Criterion(
+        id = "ecran_social",
+        label = "Écran réseaux & vidéo",
+        category = "Équilibre & Habitudes",
+        lowLabel = "0 min",
+        highLabel = "Élevé",
+        trackingMode = TrackingMode.NONE,
+        sortOrder = 38,
+        valueType = CriterionValueType.DURATION,
+        causalRole = CausalRole.LEVER,
+        questionPrompt = "Combien de temps passé sur les réseaux sociaux et vidéos aujourd'hui ?",
+      ),
+      Criterion(
+        id = "deverrouillages",
+        label = "Déverrouillages téléphone",
+        category = "Équilibre & Habitudes",
+        lowLabel = "Faible",
+        highLabel = "Très fréquent",
+        trackingMode = TrackingMode.NONE,
+        sortOrder = 39,
+        valueType = CriterionValueType.NUMBER,
+        unit = "fois",
+        causalRole = CausalRole.LEVER,
+        questionPrompt = "Combien de fois avez-vous déverrouillé votre téléphone aujourd'hui ?",
+      ),
+      Criterion(
+        id = "vfc_hrv",
+        label = "Variabilité cardiaque (VFC)",
+        category = "Corps & Santé",
+        lowLabel = "Basse",
+        highLabel = "Élevée",
+        trackingMode = TrackingMode.NONE,
+        sortOrder = 40,
+        valueType = CriterionValueType.NUMBER,
+        unit = "ms",
+        causalRole = CausalRole.LEVER,
+        questionPrompt = "Quelle était votre variabilité cardiaque (RMSSD) aujourd'hui ?",
+      ),
+      Criterion(
+        id = "variation_pression",
+        label = "Variation de pression",
+        category = "Loisirs & Environnement",
+        lowLabel = "Chute",
+        highLabel = "Hausse",
+        trackingMode = TrackingMode.NONE,
+        sortOrder = 41,
+        valueType = CriterionValueType.NUMBER,
+        unit = "hPa",
+        causalRole = CausalRole.LEVER,
+        questionPrompt = "Quelle a été la variation de pression atmosphérique sur 24h ?",
+      ),
+      Criterion(
+        id = "precipitations",
+        label = "Précipitations locales",
+        category = "Loisirs & Environnement",
+        lowLabel = "Sec",
+        highLabel = "Pluvieux",
+        trackingMode = TrackingMode.NONE,
+        sortOrder = 42,
+        valueType = CriterionValueType.NUMBER,
+        unit = "mm",
+        causalRole = CausalRole.LEVER,
+        questionPrompt = "Quel a été le cumul de précipitations locales aujourd'hui ?",
       ),
     )
 }

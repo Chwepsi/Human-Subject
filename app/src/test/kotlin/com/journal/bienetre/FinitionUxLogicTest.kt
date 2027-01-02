@@ -57,36 +57,48 @@ class FinitionUxLogicTest {
     val entries =
       listOf(
         DailyEntry(
+          date = "2026-12-16",
+          values = mapOf("satisfaction" to "2", "sommeil" to "2", "contexte_journee" to "Travail"),
+        ),
+        DailyEntry(
+          date = "2026-12-17",
+          values = mapOf("satisfaction" to "3", "sommeil" to "3", "contexte_journee" to "Travail"),
+        ),
+        DailyEntry(
+          date = "2026-12-18",
+          values = mapOf("satisfaction" to "4", "sommeil" to "4", "contexte_journee" to "Sport"),
+        ),
+        DailyEntry(
+          date = "2026-12-19",
+          values = mapOf("satisfaction" to "5", "sommeil" to "5", "contexte_journee" to "Sport"),
+        ),
+        DailyEntry(
           date = "2026-12-20",
-          values = mapOf(
-            "satisfaction" to "2",
-            "sommeil" to "2",
-            "contexte_journee" to "Travail",
-          ),
+          values = mapOf("satisfaction" to "2", "sommeil" to "2", "contexte_journee" to "Travail"),
         ),
         DailyEntry(
           date = "2026-12-22",
-          values = mapOf(
-            "satisfaction" to "5",
-            "sommeil" to "5",
-            "contexte_journee" to "Sport",
-          ),
+          values = mapOf("satisfaction" to "5", "sommeil" to "5", "contexte_journee" to "Sport"),
         ),
         DailyEntry(
           date = "2026-12-21",
-          values = mapOf(
-            "satisfaction" to "4",
-            "sommeil" to "4",
-            "contexte_journee" to "Travail",
-          ),
+          values = mapOf("satisfaction" to "4", "sommeil" to "4", "contexte_journee" to "Travail"),
         ),
       )
     val byDate = entries.associateBy { it.date }
     val derived = DerivedUiStateCalculator.computeDatasetDerived(criteria, byDate)
 
-    assertEquals(listOf("2026-12-22", "2026-12-21", "2026-12-20"), derived.sortedEntriesDesc.map { it.date })
+    assertEquals(
+      listOf("2026-12-22", "2026-12-21", "2026-12-20", "2026-12-19", "2026-12-18", "2026-12-17", "2026-12-16"),
+      derived.sortedEntriesDesc.map { it.date },
+    )
     assertTrue(derived.correlations.isNotEmpty())
     assertEquals(listOf("Travail", "Sport"), derived.textSuggestionsByCriterion["contexte_journee"])
+
+    // Below 7 shared days, default correlations stay empty to avoid noisy early links
+    val sparseDerived =
+      DerivedUiStateCalculator.computeDatasetDerived(criteria, entries.take(5).associateBy { it.date })
+    assertTrue(sparseDerived.correlations.isEmpty())
     assertEquals(
       CsvExporter.activeCsvColumns(criteria, entries),
       derived.activeCsvColumns,

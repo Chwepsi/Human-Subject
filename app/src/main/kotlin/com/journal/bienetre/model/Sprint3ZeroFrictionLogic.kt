@@ -25,6 +25,7 @@ data class ObjectiveQuickFillHints(
 data class AnalysisPlainSummary(
   val sentences: List<String>,
   val suggestedChallenge: ExperimentCandidateSuggestion?,
+  val recentChangePointLine: String? = null,
 )
 
 /**
@@ -392,9 +393,13 @@ object Sprint3ZeroFrictionLogic {
           "Sur les ${summary.recentWindowDays} derniers jours, votre niveau reste stable autour de $recentDisp."
       }
 
+    val recentChangePoint =
+      report.habitEvolutionReport?.changePoints?.firstOrNull { it.isRecent }?.summaryFr
+
     return AnalysisPlainSummary(
       sentences = listOf(sentence1, sentence2, sentence3),
       suggestedChallenge = report.experimentSuggestions.firstOrNull(),
+      recentChangePointLine = recentChangePoint,
     )
   }
 

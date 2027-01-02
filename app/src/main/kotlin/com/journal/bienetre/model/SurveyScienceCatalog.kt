@@ -340,6 +340,7 @@ object SurveyScienceCatalog {
         tier = CatalogTier.ESSENTIAL,
         shortRationale = "Qualité globale du lien social (évite de multiplier 3 sous-critères).",
         estimatedSeconds = 4,
+        allowUnknownSkip = true,
       ),
       CriterionPsychometricSpec(
         id = "productivite",
@@ -465,6 +466,7 @@ object SurveyScienceCatalog {
         tier = CatalogTier.COMPLEMENTARY,
         shortRationale = "Sous-dimension spécifique si vous voulez la distinguer d'« Échanges sociaux ».",
         estimatedSeconds = 4,
+        allowUnknownSkip = true,
       ),
       CriterionPsychometricSpec(
         id = "amities",
@@ -474,6 +476,7 @@ object SurveyScienceCatalog {
         tier = CatalogTier.COMPLEMENTARY,
         shortRationale = "Sous-dimension amicale (à éviter en doublon avec « Échanges sociaux »).",
         estimatedSeconds = 4,
+        allowUnknownSkip = true,
       ),
       CriterionPsychometricSpec(
         id = "entraide",
@@ -492,6 +495,7 @@ object SurveyScienceCatalog {
         tier = CatalogTier.COMPLEMENTARY,
         shortRationale = "Évaluation ciblée sur la sphère pro/études.",
         estimatedSeconds = 4,
+        allowUnknownSkip = true,
       ),
       CriterionPsychometricSpec(
         id = "contexte_journee",
@@ -563,6 +567,64 @@ object SurveyScienceCatalog {
         shortCue = "météo locale",
         tier = CatalogTier.COMPLEMENTARY,
         shortRationale = "Collecté automatiquement via la météo locale.",
+        estimatedSeconds = 2,
+        supportsPassiveCollection = true,
+        allowUnknownSkip = true,
+      ),
+      CriterionPsychometricSpec(
+        id = "ecran_social",
+        questionPrompt = "Combien de temps passé sur les réseaux sociaux et vidéos aujourd'hui ?",
+        shortCue = "réseaux & vidéo · auto UsageStats",
+        quickPresets =
+          listOf(
+            QuickValuePreset("0 min", "00:00"),
+            QuickValuePreset("30 min", "00:30"),
+            QuickValuePreset("1h", "01:00"),
+            QuickValuePreset("2h", "02:00"),
+            QuickValuePreset("3h", "03:00"),
+          ),
+        tier = CatalogTier.COMPLEMENTARY,
+        shortRationale = "Distingue l'usage réseaux/vidéo du temps d'écran utile (100 % passif).",
+        estimatedSeconds = 2,
+        supportsPassiveCollection = true,
+        allowUnknownSkip = true,
+      ),
+      CriterionPsychometricSpec(
+        id = "deverrouillages",
+        questionPrompt = "Combien de fois avez-vous déverrouillé votre téléphone aujourd'hui ?",
+        shortCue = "fragmentation attentionnelle · auto",
+        tier = CatalogTier.COMPLEMENTARY,
+        shortRationale = "Mesure passive de la fragmentation attentionnelle via UsageStats.",
+        estimatedSeconds = 2,
+        supportsPassiveCollection = true,
+        allowUnknownSkip = true,
+      ),
+      CriterionPsychometricSpec(
+        id = "vfc_hrv",
+        questionPrompt = "Quelle était votre variabilité cardiaque (RMSSD) aujourd'hui ?",
+        shortCue = "si montre / Health Connect",
+        tier = CatalogTier.COMPLEMENTARY,
+        shortRationale = "Biomarqueur passif de récupération nerveuse et de stress (Health Connect).",
+        estimatedSeconds = 2,
+        supportsPassiveCollection = true,
+        allowUnknownSkip = true,
+      ),
+      CriterionPsychometricSpec(
+        id = "variation_pression",
+        questionPrompt = "Quelle a été la variation de pression atmosphérique sur 24h ?",
+        shortCue = "météo locale (Δ 24h hPa)",
+        tier = CatalogTier.COMPLEMENTARY,
+        shortRationale = "Variation barométrique sur 24h collectée automatiquement (météo locale).",
+        estimatedSeconds = 2,
+        supportsPassiveCollection = true,
+        allowUnknownSkip = true,
+      ),
+      CriterionPsychometricSpec(
+        id = "precipitations",
+        questionPrompt = "Quel a été le cumul de précipitations locales aujourd'hui ?",
+        shortCue = "météo locale (mm)",
+        tier = CatalogTier.COMPLEMENTARY,
+        shortRationale = "Cumul de pluie collecté automatiquement via la météo locale.",
         estimatedSeconds = 2,
         supportsPassiveCollection = true,
         allowUnknownSkip = true,
@@ -669,6 +731,34 @@ object SurveyScienceCatalog {
       4 -> "Plutôt élevé"
       5 -> criterion.highLabel
       else -> ""
+    }
+  }
+
+  /**
+   * Lot 2 #9: Concise 1-2 word micro-label for Express Mode buttons 1..5 so every anchor
+   * (including 2 and 4) is legible before tapping without visual clutter.
+   */
+  fun shortScaleAnchorFor(criterion: Criterion, score: Int): String {
+    val full = scaleAnchorFor(criterion, score).trim()
+    if (full.isEmpty()) return ""
+    val beforeSlash = full.substringBefore("/").trim()
+    val simplified =
+      beforeSlash
+        .replace("(e)", "")
+        .replace("Plutôt ", "", ignoreCase = true)
+        .replace(" ou tendus", "", ignoreCase = true)
+        .replace(" et équilibrés", "", ignoreCase = true)
+        .replace("Plein d'", "Plein ", ignoreCase = true)
+        .trim()
+    val words = simplified.split(Regex("\\s+")).filter { it.isNotBlank() }
+    val compact =
+      when {
+        words.isEmpty() -> full
+        words.size <= 2 -> words.joinToString(" ")
+        else -> words.take(2).joinToString(" ")
+      }
+    return compact.replaceFirstChar {
+      if (it.isLowerCase()) it.titlecase(Locale.FRENCH) else it.toString()
     }
   }
 

@@ -5,6 +5,7 @@ import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.health.connect.HealthConnectException
 import android.health.connect.HealthConnectManager
@@ -13,6 +14,7 @@ import android.health.connect.ReadRecordsRequestUsingFilters
 import android.health.connect.ReadRecordsResponse
 import android.health.connect.TimeInstantRangeFilter
 import android.health.connect.datatypes.ExerciseSessionRecord
+import android.health.connect.datatypes.HeartRateVariabilityRmssdRecord
 import android.health.connect.datatypes.HydrationRecord
 import android.health.connect.datatypes.NutritionRecord
 import android.health.connect.datatypes.Record
@@ -244,11 +246,13 @@ object PassiveCollectorManager {
       val event = UsageEvents.Event()
       var screenOnStartMs: Long? = null
       var interactiveMs = 0L
+      var unlockCount = 0
 
       while (events.hasNextEvent()) {
         events.getNextEvent(event)
         when (event.eventType) {
           UsageEvents.Event.SCREEN_INTERACTIVE -> {
+            unlockCount++
             if (screenOnStartMs == null) screenOnStartMs = event.timeStamp
           }
           UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
@@ -272,6 +276,33 @@ object PassiveCollectorManager {
       val screenMins = (interactiveMs / 60_000L).toInt().coerceIn(0, 1440)
       if (screenMins > 0) {
         result["temps_ecran"] = ValueFormatters.minutesToHhMm(screenMins)
+      }
+      if (unlockCount > 0) {
+        result["deverrouillages"] = unlockCount.toString()
+      }
+
+      // Social & Video screen time via ApplicationInfo.category (API 26+, zero extra permission)
+      val pm = context.packageManager
+      val dayIntervals = extractForegroundIntervals(usm, dayStartMs, dayEndMs)
+      val socialMins =
+        if (dayIntervals.isNotEmpty()) {
+          PassiveEveningReconciliationLogic.computeCategorizedScreenMinutes(dayIntervals) { pkg ->
+            isSocialOrVideoPackage(pm, pkg)
+          }
+        } else {
+          val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, dayStartMs, dayEndMs)
+          val socialMs =
+            stats.sumOf { stat ->
+              if (stat.totalTimeInForeground > 0L && isSocialOrVideoPackage(pm, stat.packageName)) {
+                stat.totalTimeInForeground
+              } else {
+                0L
+              }
+            }
+          (socialMs / 60_000L).toInt().coerceIn(0, 1440)
+        }
+      if (socialMins > 0 || screenMins > 0) {
+        result["ecran_social"] = ValueFormatters.minutesToHhMm(socialMins)
       }
     }
 
@@ -408,22 +439,31 @@ object PassiveCollectorManager {
     return intervals
   }
 
+  private fun isSocialOrVideoPackage(pm: PackageManager, packageName: String): Boolean {
+    return runCatching {
+      val info = pm.getApplicationInfo(packageName, 0)
+      info.category == ApplicationInfo.CATEGORY_SOCIAL ||
+        info.category == ApplicationInfo.CATEGORY_VIDEO
+    }.getOrDefault(false)
+  }
+
   private fun fetchOpenMeteoForDate(city: WeatherCityPreset, date: LocalDate): Map<String, String> {
     val result = mutableMapOf<String, String>()
     if (date.isAfter(LocalDate.now())) return result
 
-    val daysAgo = ChronoUnit.DAYS.between(date, LocalDate.now())
+    val prevDate = date.minusDays(1)
+    val daysAgo = ChronoUnit.DAYS.between(prevDate, LocalDate.now())
     val baseUrl =
       if (daysAgo > 85L) "https://archive-api.open-meteo.com/v1/archive"
       else "https://api.open-meteo.com/v1/forecast"
     val urlStr =
       String.format(
         Locale.ROOT,
-        "%s?latitude=%.4f&longitude=%.4f&daily=sunshine_duration,temperature_2m_max&timezone=auto&start_date=%s&end_date=%s",
+        "%s?latitude=%.4f&longitude=%.4f&daily=sunshine_duration,temperature_2m_max,precipitation_sum&hourly=surface_pressure&timezone=auto&start_date=%s&end_date=%s",
         baseUrl,
         city.latitude,
         city.longitude,
-        date.toString(),
+        prevDate.toString(),
         date.toString(),
       )
 
@@ -437,23 +477,80 @@ object PassiveCollectorManager {
         if (conn.responseCode !in 200..299) return@runCatching result
         val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         val json = JSONObject(body)
-        val daily = json.optJSONObject("daily") ?: return@runCatching result
-        val sunshineArr = daily.optJSONArray("sunshine_duration")
-        if (sunshineArr != null && sunshineArr.length() > 0 && !sunshineArr.isNull(0)) {
-          val secs = sunshineArr.optDouble(0, Double.NaN)
-          if (secs.isFinite() && secs >= 0.0) {
-            val mins = (secs / 60.0).roundToInt().coerceIn(0, 1440)
-            result["ensoleillement"] = ValueFormatters.minutesToHhMm(mins)
+        val dateIso = date.toString()
+        val prevDateIso = prevDate.toString()
+
+        val daily = json.optJSONObject("daily")
+        if (daily != null) {
+          val dailyTimes = daily.optJSONArray("time")
+          var targetIdx = -1
+          if (dailyTimes != null) {
+            for (i in 0 until dailyTimes.length()) {
+              if (dailyTimes.optString(i) == dateIso) {
+                targetIdx = i
+                break
+              }
+            }
+          }
+          if (targetIdx < 0 && dailyTimes != null && dailyTimes.length() > 0) {
+            targetIdx = dailyTimes.length() - 1
+          }
+          if (targetIdx >= 0) {
+            val sunshineArr = daily.optJSONArray("sunshine_duration")
+            if (sunshineArr != null && targetIdx < sunshineArr.length() && !sunshineArr.isNull(targetIdx)) {
+              val secs = sunshineArr.optDouble(targetIdx, Double.NaN)
+              if (secs.isFinite() && secs >= 0.0) {
+                val mins = (secs / 60.0).roundToInt().coerceIn(0, 1440)
+                result["ensoleillement"] = ValueFormatters.minutesToHhMm(mins)
+              }
+            }
+            val tempArr = daily.optJSONArray("temperature_2m_max")
+            if (tempArr != null && targetIdx < tempArr.length() && !tempArr.isNull(targetIdx)) {
+              val temp = tempArr.optDouble(targetIdx, Double.NaN)
+              if (temp.isFinite()) {
+                val rounded = (temp * 10.0).roundToInt() / 10.0
+                result["temperature_ext"] =
+                  if (rounded == rounded.toLong().toDouble()) rounded.toLong().toString()
+                  else rounded.toString()
+              }
+            }
+            val precipArr = daily.optJSONArray("precipitation_sum")
+            if (precipArr != null && targetIdx < precipArr.length() && !precipArr.isNull(targetIdx)) {
+              val mm = precipArr.optDouble(targetIdx, Double.NaN)
+              if (mm.isFinite() && mm >= 0.0) {
+                val rounded = (mm * 10.0).roundToInt() / 10.0
+                result["precipitations"] =
+                  if (rounded == rounded.toLong().toDouble()) rounded.toLong().toString()
+                  else rounded.toString()
+              }
+            }
           }
         }
-        val tempArr = daily.optJSONArray("temperature_2m_max")
-        if (tempArr != null && tempArr.length() > 0 && !tempArr.isNull(0)) {
-          val temp = tempArr.optDouble(0, Double.NaN)
-          if (temp.isFinite()) {
-            val rounded = (temp * 10.0).roundToInt() / 10.0
-            result["temperature_ext"] =
-              if (rounded == rounded.toLong().toDouble()) rounded.toLong().toString()
-              else rounded.toString()
+
+        val hourly = json.optJSONObject("hourly")
+        if (hourly != null) {
+          val hTimes = hourly.optJSONArray("time")
+          val hPress = hourly.optJSONArray("surface_pressure")
+          if (hTimes != null && hPress != null) {
+            val len = minOf(hTimes.length(), hPress.length())
+            val timestamps = ArrayList<String>(len)
+            val pressures = ArrayList<Double?>(len)
+            for (i in 0 until len) {
+              timestamps.add(hTimes.optString(i, ""))
+              pressures.add(if (hPress.isNull(i)) null else hPress.optDouble(i, Double.NaN))
+            }
+            val deltaHpa =
+              PassiveEveningReconciliationLogic.computePressureDeltaHpa(
+                targetDateIso = dateIso,
+                previousDateIso = prevDateIso,
+                hourlyTimestamps = timestamps,
+                hourlyPressures = pressures,
+              )
+            if (deltaHpa != null && deltaHpa.isFinite()) {
+              result["variation_pression"] =
+                if (deltaHpa == deltaHpa.toLong().toDouble()) deltaHpa.toLong().toString()
+                else deltaHpa.toString()
+            }
           }
         }
         result
@@ -472,6 +569,7 @@ private object HealthConnectApi34 {
       HealthPermissions.READ_STEPS,
       HealthPermissions.READ_EXERCISE,
       HealthPermissions.READ_RESTING_HEART_RATE,
+      HealthPermissions.READ_HEART_RATE_VARIABILITY,
       HealthPermissions.READ_HYDRATION,
       HealthPermissions.READ_NUTRITION,
     )
@@ -581,6 +679,24 @@ private object HealthConnectApi34 {
         val roundedKcal = totalKcal.roundToInt()
         if (roundedKcal in 100..10_000) {
           result["apports_kcal"] = roundedKcal.toString()
+        }
+      }
+    }
+
+    // 7. Heart Rate Variability (RMSSD, ms) — passive recovery & nervous system biomarker
+    if (HealthPermissions.READ_HEART_RATE_VARIABILITY in grantedPermissions) {
+      val hrvRecords =
+        readRecordsSafe(manager, HeartRateVariabilityRmssdRecord::class.java, dayStart, dayEnd)
+      if (hrvRecords.isNotEmpty()) {
+        val validMs =
+          hrvRecords
+            .map { it.heartRateVariabilityMillis }
+            .filter { it.isFinite() && it in 5.0..300.0 }
+        if (validMs.isNotEmpty()) {
+          val avgMs = (validMs.average() * 10.0).roundToInt() / 10.0
+          result["vfc_hrv"] =
+            if (avgMs == avgMs.toLong().toDouble()) avgMs.toLong().toString()
+            else avgMs.toString()
         }
       }
     }

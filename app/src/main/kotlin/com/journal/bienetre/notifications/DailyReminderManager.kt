@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -19,6 +20,7 @@ import com.journal.bienetre.data.AutoBackupManager
 import com.journal.bienetre.data.JournalDatabaseHelper
 import com.journal.bienetre.model.CsvDelimiter
 import com.journal.bienetre.model.DailyEntry
+import com.journal.bienetre.model.MorningCaptureLogic
 import com.journal.bienetre.model.SmartReminderEstimate
 import com.journal.bienetre.model.Sprint2RegularityLogic
 import com.journal.bienetre.widget.JournalMoodWidgetProvider
@@ -39,20 +41,30 @@ object DailyReminderManager {
   const val PREFS_NAME = "journal_prefs"
   const val KEY_REMINDER_ENABLED = "daily_reminder_enabled"
   const val KEY_REMINDER_MANUAL_MINUTES = "daily_reminder_manual_minutes"
+  const val KEY_MORNING_SLEEP_ENABLED = "morning_sleep_reminder_enabled"
+  const val KEY_MORNING_SLEEP_MINUTES = "morning_sleep_reminder_minutes"
 
   const val CHANNEL_ID = "daily_journal_reminder"
+  const val CHANNEL_ID_MORNING = "morning_sleep_reminder"
   const val NOTIFICATION_ID = 2001
+  const val NOTIFICATION_ID_MORNING = 2002
 
   const val ACTION_DAILY_ALARM = "com.journal.bienetre.action.DAILY_REMINDER_ALARM"
   const val ACTION_SNOOZE_ALARM = "com.journal.bienetre.action.DAILY_REMINDER_SNOOZE_ALARM"
   const val ACTION_SNOOZE_CLICKED = "com.journal.bienetre.action.DAILY_REMINDER_SNOOZE_CLICKED"
+  const val ACTION_MORNING_SLEEP_ALARM = "com.journal.bienetre.action.MORNING_SLEEP_REMINDER_ALARM"
+  const val ACTION_MORNING_SLEEP_RATE_PREFIX = "com.journal.bienetre.action.MORNING_SLEEP_RATE_"
 
   const val EXTRA_OPEN_TODAY_FROM_REMINDER = "open_today_from_reminder"
+  const val EXTRA_MORNING_SLEEP_SCORE = "morning_sleep_score"
 
   private const val REQ_DAILY_ALARM = 4001
   private const val REQ_SNOOZE_ALARM = 4002
   private const val REQ_OPEN_APP = 4003
   private const val REQ_SNOOZE_ACTION = 4004
+  private const val REQ_MORNING_ALARM = 4101
+  private const val REQ_MORNING_OPEN = 4102
+  private const val REQ_MORNING_RATE_BASE = 4110
   private const val ONE_HOUR_MS = 60L * 60L * 1000L
 
   fun isReminderEnabled(context: Context): Boolean {
@@ -75,6 +87,31 @@ object DailyReminderManager {
     val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val stored = minutesOfDay?.coerceIn(0, 1439) ?: -1
     prefs.edit().putInt(KEY_REMINDER_MANUAL_MINUTES, stored).apply()
+  }
+
+  fun isMorningSleepReminderEnabled(context: Context): Boolean {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getBoolean(KEY_MORNING_SLEEP_ENABLED, false)
+  }
+
+  fun setMorningSleepReminderEnabled(context: Context, enabled: Boolean) {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit().putBoolean(KEY_MORNING_SLEEP_ENABLED, enabled).apply()
+  }
+
+  fun getMorningSleepReminderMinutes(context: Context): Int {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw =
+      prefs.getInt(
+        KEY_MORNING_SLEEP_MINUTES,
+        MorningCaptureLogic.DEFAULT_MORNING_REMINDER_MINUTES,
+      )
+    return raw.coerceIn(0, 1439)
+  }
+
+  fun setMorningSleepReminderMinutes(context: Context, minutesOfDay: Int) {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit().putInt(KEY_MORNING_SLEEP_MINUTES, minutesOfDay.coerceIn(0, 1439)).apply()
   }
 
   fun hasNotificationPermission(context: Context): Boolean {
@@ -148,15 +185,186 @@ object DailyReminderManager {
   fun onTodayEntrySaved(context: Context, entries: List<DailyEntry>? = null) {
     val appCtx = context.applicationContext
     NotificationManagerCompat.from(appCtx).cancel(NOTIFICATION_ID)
+    NotificationManagerCompat.from(appCtx).cancel(NOTIFICATION_ID_MORNING)
     val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
     if (alarmManager != null) {
       cancelSnoozeAlarm(appCtx, alarmManager)
     }
     syncSchedule(appCtx, entries)
+    syncMorningSchedule(appCtx)
   }
 
   fun dismissNotification(context: Context) {
     NotificationManagerCompat.from(context.applicationContext).cancel(NOTIFICATION_ID)
+  }
+
+  fun dismissMorningNotification(context: Context) {
+    NotificationManagerCompat.from(context.applicationContext).cancel(NOTIFICATION_ID_MORNING)
+  }
+
+  fun ensureMorningNotificationChannel(context: Context) {
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    if (nm.getNotificationChannel(CHANNEL_ID_MORNING) != null) return
+    val channel =
+      NotificationChannel(
+        CHANNEL_ID_MORNING,
+        "Micro-rappel matinal (sommeil)",
+        NotificationManager.IMPORTANCE_DEFAULT,
+      ).apply {
+        description = "Notation en 1 tap de la qualité du sommeil au réveil dans le brouillon du jour"
+      }
+    nm.createNotificationChannel(channel)
+  }
+
+  fun syncMorningSchedule(context: Context) {
+    val appCtx = context.applicationContext
+    val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+
+    if (!isMorningSleepReminderEnabled(appCtx) || !hasNotificationPermission(appCtx)) {
+      cancelMorningAlarm(appCtx, alarmManager)
+      return
+    }
+
+    val realDb = JournalDatabaseHelper(appCtx, JournalDatabaseHelper.REAL_DB_NAME)
+    val today = LocalDate.now()
+    val todayIso = today.toString()
+    val todayEntry = realDb.getAllEntries().firstOrNull { it.date == todayIso }
+    val todayDraft = realDb.getAllDrafts()[todayIso]
+    val needsToday =
+      todayEntry == null &&
+        todayDraft?.values?.get("sommeil")?.toIntOrNull()?.takeIf { it in 1..5 } == null
+
+    val targetMinutes = getMorningSleepReminderMinutes(appCtx)
+    val now = ZonedDateTime.now(ZoneId.systemDefault())
+    val hour = (targetMinutes / 60).coerceIn(0, 23)
+    val minute = (targetMinutes % 60).coerceIn(0, 59)
+    val todayTarget = today.atTime(hour, minute).atZone(now.zone)
+    val nextTrigger =
+      if (needsToday && todayTarget.isAfter(now.plusSeconds(5))) {
+        todayTarget
+      } else {
+        today.plusDays(1).atTime(hour, minute).atZone(now.zone)
+      }
+
+    val intent =
+      Intent(appCtx, DailyReminderReceiver::class.java).apply {
+        action = ACTION_MORNING_SLEEP_ALARM
+      }
+    val pi =
+      PendingIntent.getBroadcast(
+        appCtx,
+        REQ_MORNING_ALARM,
+        intent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    scheduleAlarmAt(alarmManager, nextTrigger.toInstant().toEpochMilli(), pi)
+  }
+
+  fun showMorningSleepNotification(
+    context: Context,
+    forcePreview: Boolean = false,
+  ): Boolean {
+    val appCtx = context.applicationContext
+    if (!hasNotificationPermission(appCtx)) return false
+
+    val realDb = JournalDatabaseHelper(appCtx, JournalDatabaseHelper.REAL_DB_NAME)
+    val todayIso = LocalDate.now().toString()
+    if (!forcePreview) {
+      val criteria = realDb.getAllCriteria()
+      val todayEntry = realDb.getAllEntries().firstOrNull { it.date == todayIso }
+      val todayDraft = realDb.getAllDrafts()[todayIso]
+      if (!MorningCaptureLogic.shouldTriggerMorningSleepReminder(criteria, todayEntry, todayDraft)) {
+        return false
+      }
+    }
+
+    ensureMorningNotificationChannel(appCtx)
+
+    val openIntent =
+      Intent(appCtx, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        putExtra(EXTRA_OPEN_TODAY_FROM_REMINDER, true)
+      }
+    val openPendingIntent =
+      PendingIntent.getActivity(
+        appCtx,
+        REQ_MORNING_OPEN,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val remoteViews = RemoteViews(appCtx.packageName, R.layout.notification_morning_sleep)
+    val rateButtons =
+      listOf(
+        1 to R.id.notif_sleep_btn_1,
+        2 to R.id.notif_sleep_btn_2,
+        3 to R.id.notif_sleep_btn_3,
+        4 to R.id.notif_sleep_btn_4,
+        5 to R.id.notif_sleep_btn_5,
+      )
+    for ((score, viewId) in rateButtons) {
+      val rateIntent =
+        Intent(appCtx, DailyReminderReceiver::class.java).apply {
+          action = "$ACTION_MORNING_SLEEP_RATE_PREFIX$score"
+          putExtra(EXTRA_MORNING_SLEEP_SCORE, score)
+        }
+      val ratePi =
+        PendingIntent.getBroadcast(
+          appCtx,
+          REQ_MORNING_RATE_BASE + score,
+          rateIntent,
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      remoteViews.setOnClickPendingIntent(viewId, ratePi)
+    }
+
+    val notification =
+      NotificationCompat.Builder(appCtx, CHANNEL_ID_MORNING)
+        .setSmallIcon(R.drawable.ic_notification_journal)
+        .setContentTitle("Au réveil : sommeil réparateur ?")
+        .setContentText("Notez de 1 à 5 directement dans le brouillon du jour.")
+        .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+        .setCustomContentView(remoteViews)
+        .setCustomBigContentView(remoteViews)
+        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        .setCategory(NotificationCompat.CATEGORY_REMINDER)
+        .setAutoCancel(true)
+        .setContentIntent(openPendingIntent)
+        .build()
+
+    return runCatching {
+      NotificationManagerCompat.from(appCtx).notify(NOTIFICATION_ID_MORNING, notification)
+      true
+    }.getOrDefault(false)
+  }
+
+  fun recordMorningSleepScoreInline(context: Context, score: Int) {
+    if (score !in 1..5) return
+    val appCtx = context.applicationContext
+    val db = JournalDatabaseHelper(appCtx, JournalDatabaseHelper.REAL_DB_NAME)
+    val todayIso = LocalDate.now().toString()
+    val existingDraft = db.getAllDrafts()[todayIso]
+    val updatedDraft =
+      MorningCaptureLogic.mergeMorningSleepIntoDraft(
+        dateIso = todayIso,
+        score = score,
+        existingDraft = existingDraft,
+      )
+    db.saveDraft(updatedDraft)
+    dismissMorningNotification(appCtx)
+    syncMorningSchedule(appCtx)
+    JournalMoodWidgetProvider.refreshAllWidgets(appCtx)
+  }
+
+  private fun cancelMorningAlarm(context: Context, alarmManager: AlarmManager) {
+    val morningIntent =
+      Intent(context, DailyReminderReceiver::class.java).apply { action = ACTION_MORNING_SLEEP_ALARM }
+    PendingIntent.getBroadcast(
+      context,
+      REQ_MORNING_ALARM,
+      morningIntent,
+      PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+    )?.let { alarmManager.cancel(it) }
   }
 
   fun scheduleSnoozeOneHour(context: Context) {
@@ -322,6 +530,12 @@ class DailyReminderReceiver : BroadcastReceiver() {
           DailyReminderManager.showReminderNotificationIfUnfilled(context)
         }
       }
+      DailyReminderManager.ACTION_MORNING_SLEEP_ALARM -> {
+        if (DailyReminderManager.isMorningSleepReminderEnabled(context)) {
+          DailyReminderManager.showMorningSleepNotification(context)
+          DailyReminderManager.syncMorningSchedule(context)
+        }
+      }
       WeeklyDigestManager.ACTION_WEEKLY_DIGEST_ALARM -> {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
@@ -361,9 +575,23 @@ class DailyReminderReceiver : BroadcastReceiver() {
       Intent.ACTION_TIME_CHANGED,
       Intent.ACTION_TIMEZONE_CHANGED -> {
         DailyReminderManager.syncSchedule(context)
+        DailyReminderManager.syncMorningSchedule(context)
         WeeklyDigestManager.syncSchedule(context)
         AutoBackupManager.syncSchedule(context)
         JournalMoodWidgetProvider.refreshAllWidgets(context)
+      }
+      else -> {
+        if (action.startsWith(DailyReminderManager.ACTION_MORNING_SLEEP_RATE_PREFIX)) {
+          val score =
+            intent.getIntExtra(DailyReminderManager.EXTRA_MORNING_SLEEP_SCORE, -1)
+              .takeIf { it in 1..5 }
+              ?: action.removePrefix(DailyReminderManager.ACTION_MORNING_SLEEP_RATE_PREFIX)
+                .toIntOrNull()
+                ?.takeIf { it in 1..5 }
+          if (score != null) {
+            DailyReminderManager.recordMorningSleepScoreInline(context, score)
+          }
+        }
       }
     }
   }

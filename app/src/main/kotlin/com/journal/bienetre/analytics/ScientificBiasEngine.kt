@@ -57,7 +57,10 @@ object ScientificBiasEngine {
       criteria.filter {
         it.valueType == CriterionValueType.SCALE_5 &&
           (it.trackingMode != TrackingMode.NONE ||
-            entries.any { e -> !e.values[it.id].isNullOrBlank() })
+            entries.any { e ->
+              val raw = e.values[it.id]
+              !raw.isNullOrBlank() && !ValueFormatters.isUnknownMarker(raw)
+            })
       }
 
     // 1 & 2. Per-entry paradata: Recall weight, Batch Backfill detection, Speeding & Straightlining
@@ -391,7 +394,10 @@ object ScientificBiasEngine {
         val missingY = mutableListOf<Double>()
         for ((d, e) in sorted) {
           val y = unwrappedTargetMap[d] ?: continue
-          if (e.values[crit.id].isNullOrBlank()) missingY.add(y) else presentY.add(y)
+          val raw = e.values[crit.id]
+          // Explicit N/A ("?") is non-informative (MCAR), never an MNAR omission
+          if (ValueFormatters.isUnknownMarker(raw)) continue
+          if (raw.isNullOrBlank()) missingY.add(y) else presentY.add(y)
         }
         val missingRatio = missingY.size.toDouble() / max(1, presentY.size + missingY.size)
         if (missingRatio in 0.15..0.85 && presentY.size >= 3 && missingY.size >= 3) {
@@ -419,7 +425,7 @@ object ScientificBiasEngine {
       }
     }
 
-    // Detector 7: Ceiling / Floor Compression & Response Shift
+    // Detector 7: Ceiling / Floor Compression
     if (targetCriterion.valueType == CriterionValueType.SCALE_5 && targetValsAll.size >= 8) {
       val topPct = ((targetValsAll.count { it >= 4.9 }.toDouble() / targetValsAll.size) * 100.0).roundToInt()
       val lowPct = ((targetValsAll.count { it <= 1.1 }.toDouble() / targetValsAll.size) * 100.0).roundToInt()
@@ -448,6 +454,158 @@ object ScientificBiasEngine {
       }
     }
 
+    // Detector 8 (Lot 3 #11): Response Shift (Schwartz & Sprangers, 1999) when N >= 45.
+    // Regresses Subjective ~ Objective + Time on objective-anchor / subjective-scale pairs
+    // to detect silent personal scale recalibration at constant objective measurement.
+    if (sorted.size >= 45) {
+      val criteriaById = criteria.associateBy { it.id }
+      val anchorPairs =
+        listOf(
+          "duree_sommeil" to "sommeil",
+          "duree_sport" to "energie",
+          "pas" to "energie",
+        )
+      data class ResponseShiftFinding(
+        val objLabel: String,
+        val subjLabel: String,
+        val betaTimeStd: Double,
+        val rawDriftPts: Double,
+        val pValue: Double,
+        val pairCount: Int,
+      )
+
+      val findings = mutableListOf<ResponseShiftFinding>()
+      for ((objId, subjId) in anchorPairs) {
+        val objCrit = criteriaById[objId] ?: continue
+        val subjCrit = criteriaById[subjId] ?: continue
+        if (!objCrit.valueType.isQuantitative || !subjCrit.valueType.isQuantitative) continue
+
+        val paired =
+          sorted.mapNotNull { (date, entry) ->
+            val rawObj = entry.values[objId] ?: return@mapNotNull null
+            val rawSubj = entry.values[subjId] ?: return@mapNotNull null
+            if (ValueFormatters.isUnknownMarker(rawObj) || ValueFormatters.isUnknownMarker(rawSubj)) {
+              return@mapNotNull null
+            }
+            val vObj = ValueFormatters.toScalarOrMinutes(objCrit.valueType, rawObj) ?: return@mapNotNull null
+            val vSubj = ValueFormatters.toScalarOrMinutes(subjCrit.valueType, rawSubj) ?: return@mapNotNull null
+            Triple(date, vObj, vSubj)
+          }
+        if (paired.size < 30) continue
+
+        val firstDate = paired.first().first
+        val lastDate = paired.last().first
+        val spanDays = ChronoUnit.DAYS.between(firstDate, lastDate).toDouble()
+        if (spanDays < 30.0) continue
+
+        val m = paired.size
+        val yVals = paired.map { it.third }
+        val xObjVals = paired.map { it.second }
+        val xTimeVals = paired.map { ChronoUnit.DAYS.between(firstDate, it.first).toDouble() }
+
+        val yMean = yVals.average()
+        val ySd = stdDev(yVals)
+        val tMean = xTimeVals.average()
+        val tSd = stdDev(xTimeVals)
+        if (ySd < 1e-6 || tSd < 1e-6) continue
+
+        val objMean = xObjVals.average()
+        val objSd = stdDev(xObjVals)
+        val zY = DoubleArray(m) { (yVals[it] - yMean) / ySd }
+        val zT = DoubleArray(m) { (xTimeVals[it] - tMean) / tSd }
+
+        val useObjControl = objSd > 1e-6
+        val pCols = if (useObjControl) 3 else 2
+        val timeColIdx = if (useObjControl) 2 else 1
+        val zObj =
+          if (useObjControl) DoubleArray(m) { (xObjVals[it] - objMean) / objSd }
+          else DoubleArray(m)
+
+        // Normal equations (X^T X) beta = X^T zY
+        val xtx = Array(pCols) { DoubleArray(pCols) }
+        val xty = DoubleArray(pCols)
+        for (i in 0 until m) {
+          val row =
+            if (useObjControl) doubleArrayOf(1.0, zObj[i], zT[i])
+            else doubleArrayOf(1.0, zT[i])
+          for (j in 0 until pCols) {
+            xty[j] += row[j] * zY[i]
+            for (k in j until pCols) {
+              xtx[j][k] += row[j] * row[k]
+            }
+          }
+        }
+        for (j in 0 until pCols) {
+          xtx[j][j] += 1e-6
+          for (k in 0 until j) xtx[j][k] = xtx[k][j]
+        }
+        val inv = TabularAnalyticsEngine.invertSymmetricMatrix(xtx) ?: continue
+        val beta = DoubleArray(pCols)
+        for (j in 0 until pCols) {
+          var s = 0.0
+          for (k in 0 until pCols) s += inv[j][k] * xty[k]
+          beta[j] = s
+        }
+
+        var sse = 0.0
+        for (i in 0 until m) {
+          val pred =
+            if (useObjControl) beta[0] + beta[1] * zObj[i] + beta[2] * zT[i]
+            else beta[0] + beta[1] * zT[i]
+          val e = zY[i] - pred
+          sse += e * e
+        }
+        val df = (m - pCols).coerceAtLeast(1)
+        val sigma2 = sse / df.toDouble()
+        val seTime = sqrt((sigma2 * inv[timeColIdx][timeColIdx]).coerceAtLeast(1e-9))
+        val betaTimeStd = beta[timeColIdx]
+        val tStat = abs(betaTimeStd) / seTime
+        val pVal = AsymmetricAndNonLinearEngine.twoSidedStudentTPValue(tStat, df.toDouble())
+        val rawDriftPts = (betaTimeStd * (ySd / tSd)) * spanDays
+
+        if (pVal <= 0.05 && abs(betaTimeStd) >= 0.22) {
+          findings.add(
+            ResponseShiftFinding(
+              objLabel = objCrit.label,
+              subjLabel = subjCrit.label,
+              betaTimeStd = betaTimeStd,
+              rawDriftPts = rawDriftPts,
+              pValue = pVal,
+              pairCount = m,
+            )
+          )
+        }
+      }
+
+      val topShift = findings.maxByOrNull { abs(it.betaTimeStd) }
+      if (topShift != null) {
+        val severity =
+          if (topShift.pValue <= 0.01 && abs(topShift.betaTimeStd) >= 0.35) BiasSeverity.HIGH
+          else BiasSeverity.MODERATE
+        val direction =
+          if (topShift.betaTimeStd > 0.0) "plus indulgente" else "plus sévère"
+        detectedBiases.add(
+          DetectedBias(
+            id = "response_shift",
+            title = "Recalibrage d'échelle (Response Shift)",
+            category = BiasCategory.PSYCHOMETRIC_SCALE,
+            severity = severity,
+            metricBadge =
+              String.format(
+                Locale.FRANCE,
+                "%+.2f pt · p=%.3f",
+                topShift.rawDriftPts,
+                topShift.pValue,
+              ),
+            evidenceText =
+              "À « ${topShift.objLabel} » identique sur ${topShift.pairCount} j, votre notation « ${topShift.subjLabel} » devient $direction au fil du temps (${String.format(Locale.FRANCE, "%+.2f", topShift.rawDriftPts)} pt sur la période, β_temps=${String.format(Locale.FRANCE, "%+.2f", topShift.betaTimeStd)}).",
+            correctionAppliedText =
+              "Contrôlé partiellement par la tendance temporelle ; appuyez-vous sur les ancres comportementales (1 à 5) et vos mesures objectives pour garder un étalon stable.",
+          )
+        )
+      }
+    }
+
     // Compute Sub-Scores (0..100)
     val freshnessScore =
       if (trackedMetaCount == 0) 75
@@ -467,7 +625,11 @@ object ScientificBiasEngine {
 
     val objectiveCount =
       criteria.count {
-        (it.trackingMode != TrackingMode.NONE || entries.any { e -> !e.values[it.id].isNullOrBlank() }) &&
+        (it.trackingMode != TrackingMode.NONE ||
+          entries.any { e ->
+            val raw = e.values[it.id]
+            !raw.isNullOrBlank() && !ValueFormatters.isUnknownMarker(raw)
+          }) &&
           it.valueType != CriterionValueType.SCALE_5 &&
           it.valueType != CriterionValueType.TEXT
       }

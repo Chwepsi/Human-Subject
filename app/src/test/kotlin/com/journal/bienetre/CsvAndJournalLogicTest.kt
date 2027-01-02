@@ -170,5 +170,8 @@ class CsvAndJournalLogicTest {
 
     val ac = correlations.first { setOf(it.criterionA.id, it.criterionB.id) == setOf("a", "c") }
     assertTrue(ac.coefficient < -0.98)
+
+    // Lot 1 #2: Default minSharedDays = 7 suppresses noisy early-day correlations
+    assertTrue(CsvExporter.computeCorrelations(criteria, entries).isEmpty())
   }
 }
